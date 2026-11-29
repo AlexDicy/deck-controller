@@ -8,6 +8,7 @@ import midi;
 import led;
 import LedDeck from led;
 import Rgb from led;
+import deck;
 import mqtt;
 import ha;
 import @std.text.parse;
@@ -17,7 +18,10 @@ import Message from discord;
 import http;
 import HttpError from http;
 import FileSystemError from @std.fs.error;
+import Metadata from @std.fs.metadata;
 import IoError from @std.io.streams;
+import ProcessError from @std.process;
+import @std.process;
 import JsonObject from @std.json;
 import Json from @std.json;
 import JsonError from @std.json;
@@ -1000,18 +1004,30 @@ discordRenew() -> int {
     return 1;
 }
 
-// Appends one line to the log beside the configuration. The daemon's standard output is buffered, so
-// this is what makes what happened readable afterwards. A log that cannot be written never stops the
-// daemon.
+// The log is capped at this many bytes.
+logCapBytes() -> long {
+    return 262144;
+}
+
+// Appends one line to the log beside the configuration, rolling it over once it passes the cap so a
+// daemon that runs for weeks cannot fill the disk. A log that cannot be written never stops the daemon.
 log(string line) {
     print(line);
-    let text = new StringBuilder();
-    text.append(line);
-    text.append("\n");
-    let file = try config.configDirectory().join("deck.log").append();
-    try file.write(text.toString().toBytes());
-    try file.flush();
-    try file.close();
+    let entry = new StringBuilder();
+    entry.append(line);
+    entry.append("\n");
+    Path file = config.configDirectory().join("deck.log");
+    Metadata? before = try file.metadata();
+    if (before != null && before.length > logCapBytes()) {
+        string existing = try file.readText();
+        long keep = 65536;
+        string tail = existing.length > keep ? existing.substring(existing.length - keep) : "";
+        try file.writeTextAtomic("--- log rolled over ---\n" + tail);
+    }
+    let handle = try file.append();
+    try handle.write(entry.toString().toBytes());
+    try handle.flush();
+    try handle.close();
 } catch (FileSystemError problem) {
 } catch (IoError problem) {
 }
@@ -1217,7 +1233,7 @@ runDaemon() -> int {
 
     // The LEDs, and the out port that drives them. A deck that cannot open the port still bridges
     // Discord, so this is reported rather than fatal.
-    LedDeck leds = deck();
+    LedDeck leds = ledDeck();
     HMIDIOUT? midi = null;
     uint midiOpened = midiOutOpen(out midi, 1, 0, 0, 0);
     if (midiOpened != 0 || midi == null) {
@@ -1231,7 +1247,6 @@ runDaemon() -> int {
     }
 
     int brightness = 100;
-    int channel = settings.deviceChannel();
     int running = 1;
     while (running == 1) {
         long sock = socket(2, 1, 0);
@@ -1309,7 +1324,7 @@ runDaemon() -> int {
         bool deafened = discord.dataFlag(current ?? "", "deaf", false);
         publishSwitch(sock, muteState, muted);
         publishSwitch(sock, deafState, deafened);
-        showDiscordState(midi, channel, muted, deafened, brightness);
+        showDiscordState(midi, muted, deafened, brightness);
         log("discord: connected, mute={muted} deaf={deafened}");
 
         bool alive = true;
@@ -1353,7 +1368,7 @@ runDaemon() -> int {
                             brightness = percent as int;
                             if (midi != null) {
                                 sendAll(midi, leds.setAll(brightness));
-                                showDiscordState(midi, channel, muted, deafened, brightness);
+                                showDiscordState(midi, muted, deafened, brightness);
                             }
                             log("led: every LED to {brightness}%");
                         }
@@ -1386,7 +1401,7 @@ runDaemon() -> int {
                     }
                     publishSwitch(sock, muteState, muted);
                     publishSwitch(sock, deafState, deafened);
-                    showDiscordState(midi, channel, muted, deafened, brightness);
+                    showDiscordState(midi, muted, deafened, brightness);
                     log("discord: now mute={muted} deaf={deafened} (published)");
                 }
             }
@@ -1419,7 +1434,7 @@ runDaemon() -> int {
                             deafened = nowDeaf;
                             publishSwitch(sock, muteState, muted);
                             publishSwitch(sock, deafState, deafened);
-                            showDiscordState(midi, channel, muted, deafened, brightness);
+                            showDiscordState(midi, muted, deafened, brightness);
                             log("discord -> ha: mute={muted} deaf={deafened}");
                         }
                     }
@@ -1475,18 +1490,17 @@ sendAll(HMIDIOUT handle, uint[] messages) {
     }
 }
 
-// Lays out the deck's LEDs. The controllers come from the profile's auto numbering, which is why the
-// scan below exists to confirm them rather than trust them.
-deck() -> LedDeck {
-    let settings = config.loadOrCreate();
-    int[] controllers = [32, 33, 34, 35, 36, 37, 38, 39];
-    return new LedDeck(settings.deviceChannel(), controllers);
+// Lays out the deck's LEDs from the deck file, so the controllers and colours can be corrected without
+// a rebuild.
+ledDeck() -> LedDeck {
+    let layout = deck.loadOrCreateDeck();
+    return new LedDeck(layout.channel(), layout.controllers());
 }
 
 // Demonstrates what the panel needed: set every LED, blank them all, then put them all back without
 // touching a control.
 ledDemo() -> int {
-    let leds = deck();
+    let leds = ledDeck();
     HMIDIOUT? handle = null;
     uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
     if (opened != 0 || handle == null) {
@@ -1544,26 +1558,27 @@ ledScan() -> int {
 //     led_value(e, 2, 100)
 //   end
 
-// The colour that reports Discord's state. Deafened outranks muted, because deafening also mutes.
-discordColour(bool muted, bool deafened) -> Rgb {
-    if (deafened) {
-        return led.deafenedColour();
-    }
-    if (muted) {
-        return led.mutedColour();
-    }
-    return led.liveColour();
-}
-
-// Paints the state encoder. The profile sets its own intensity when it applies a colour, so the level
-// Home Assistant asked for follows straight after.
-showDiscordState(HMIDIOUT? handle, int channel, bool muted, bool deafened, int brightness) {
+// Paints the state encoder with the colour the deck file names for Discord's state, then re-sends the
+// level Home Assistant asked for, because the profile sets its own intensity when it applies a colour.
+// The deck file is read here rather than cached, so editing it takes effect on the next repaint.
+showDiscordState(HMIDIOUT? handle, bool muted, bool deafened, int brightness) {
     if (handle == null) {
         return;
     }
-    Rgb colour = discordColour(muted, deafened);
-    sendAll(handle, led.rgbMessages(channel, 0, colour.red, colour.green, colour.blue));
-    sendAll(handle, [led.controlMessage(channel, 32, brightness)]);
+    let layout = deck.loadOrCreateDeck();
+    Rgb colour = layout.liveColour();
+    if (deafened) {
+        colour = layout.deafenedColour();
+    } else if (muted) {
+        colour = layout.mutedColour();
+    }
+    int element = layout.stateElement();
+    sendAll(handle, led.rgbMessages(layout.channel(), element, colour.red, colour.green,
+        colour.blue));
+    int controller = layout.controllerFor(element);
+    if (controller >= 0) {
+        sendAll(handle, [led.controlMessage(layout.channel(), controller, brightness)]);
+    }
 }
 
 // Sets one controller's LED and leaves it there, so the change can be seen without racing a sweep.
@@ -1630,9 +1645,55 @@ ledRgb() -> int {
     return 0;
 }
 
+// Registers, removes or reports the logon task. It runs tools/autostart.ps1 beside the executable, so
+// the task definition has one home rather than being repeated here.
+autostart() -> int {
+    let args = environment.arguments();
+    if (args.length < 2 || (args[1] != "install" && args[1] != "remove" && args[1] != "status")) {
+        print("usage: autostart <install|remove|status>");
+        return 1;
+    }
+    Path? here = environment.executablePath();
+    Path? folder = null;
+    if (here != null) {
+        folder = here.parent();
+    }
+    if (folder == null) {
+        print("could not tell where this executable is");
+        return 1;
+    }
+    Path script = folder.join("tools").join("autostart.ps1");
+    if (!script.exists()) {
+        print("no task script at {script}");
+        return 1;
+    }
+    string option = "-Status";
+    if (args[1] == "install") {
+        option = "-Install";
+    } else if (args[1] == "remove") {
+        option = "-Uninstall";
+    }
+    let result = try process.run(Path("powershell"),
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), option],
+        captureOutput: true);
+    string printed = result.stdout.trim();
+    if (!printed.isEmpty()) {
+        print(printed);
+    }
+    if (!result.status.succeeded()) {
+        eprint("the task script failed");
+        return 1;
+    }
+    return 0;
+} catch (ProcessError problem) {
+    eprint("could not run PowerShell: {problem.message}");
+    return 1;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
+    int result = 0;
     switch (which) {
         "config-path" -> showConfigPath(),
         "config-show" -> showConfig(),
@@ -1660,10 +1721,11 @@ main() -> int {
         "led-scan" -> ledScan(),
         "led-set" -> ledSet(),
         "led-rgb" -> ledRgb(),
+        "autostart" -> result = autostart(),
         default -> {
             showConfigPath();
             probeMidi();
         },
     }
-    return 0;
+    return result;
 }

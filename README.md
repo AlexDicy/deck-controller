@@ -14,7 +14,8 @@ receive an Ens function).
 ```
 ens.package          package manifest (ens version, native libraries)
 src/main.ens         entry point + probe mode
-src/config.ens       settings: where the file lives, defaults, load and save
+src/config.ens       credentials and connections: where the file lives, defaults, load and save
+src/deck.ens         the panel: LED controllers, state colours, gesture mappings
 src/midi.ens         pure MIDI message helpers
 src/mqtt.ens         MQTT 3.1.1 packet codec (encoder + parser)
 src/ha.ens           Home Assistant MQTT discovery payloads
@@ -33,14 +34,21 @@ ens check           # problems only
 
 ## Configuration
 
-Settings live in `%APPDATA%\deck-controller\config.json` (roaming). The first run writes a file with
-every key present; fill in the Discord application id and the MQTT broker details.
+Two files live in `%APPDATA%\deck-controller\` (roaming), and the first run writes both:
+
+- **`config.json`** — credentials and connections: the Discord application id and secret, MQTT broker
+  details, MIDI port names. Keep it private.
+- **`deck.json`** — what the panel is made of: the LED controllers, the three state colours, and the
+  gesture-to-action mappings. Safe to share or keep in version control.
 
 ```sh
-./controller.exe config-path    # print where the file is
-./controller.exe init-config    # write it if missing, then report what still needs filling in
+./controller.exe config-path    # print where the files are
+./controller.exe init-config    # write them if missing, then report what still needs filling in
 ./controller.exe config-show    # print the resolved settings
 ```
+
+Edit `deck.json` to retune colours or remap a control; the daemon reads it on every repaint, so a
+change takes effect without a restart.
 
 ## Probe mode
 
@@ -61,14 +69,15 @@ The current `main.ens` is a diagnostic tool. Each argument runs one probe:
 ## Autostart
 
 ```sh
-powershell -ExecutionPolicy Bypass -File tools/autostart.ps1 -Install
-powershell -ExecutionPolicy Bypass -File tools/autostart.ps1 -Status
-powershell -ExecutionPolicy Bypass -File tools/autostart.ps1 -Uninstall
+./controller.exe autostart install   # register the per-user logon task
+./controller.exe autostart status    # report what is registered
+./controller.exe autostart remove    # remove it
 ```
 
 Per-user and at logon, with no administrator rights, because Discord IPC lives in the user's
 session. The task runs `controller.exe run`, is hidden, has no execution time limit, and restarts
-three times a minute apart if it exits.
+three times a minute apart if it exits. `tools/autostart.ps1` defines the task, so it lives in one
+place rather than being duplicated in the binary; the command exits non-zero when it fails.
 
 ## Environment
 

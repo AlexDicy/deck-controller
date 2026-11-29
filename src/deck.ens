@@ -1,0 +1,190 @@
+// What the panel is made of: the MIDI channel, which controller each LED answers on, the colours
+// that report Discord's state, and which gesture on which control does what.
+//
+// This lives in its own file, `deck.json`, rather than in the configuration: the configuration holds
+// credentials, while this half is safe to keep in version control, paste into an issue, or share.
+import Path from @std.fs;
+import FileSystemError from @std.fs.error;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonError from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+import List from @std.collections.list;
+import led;
+import Rgb from led;
+import config;
+
+// The deck file, beside the configuration.
+export deckFile() -> Path {
+    return config.configDirectory().join("deck.json");
+}
+
+// A three-number array, the shape an RGB triple takes in JSON.
+triple(int red, int green, int blue) -> JsonArray {
+    JsonArray values = new JsonArray();
+    values.push(JsonNumber.of(red as long));
+    values.push(JsonNumber.of(green as long));
+    values.push(JsonNumber.of(blue as long));
+    return values;
+}
+
+// The panel's layout and colours, read from that file with a default for anything missing.
+export final class Deck {
+    JsonObject document;
+
+    public constructor(this.document);
+
+    leds() -> JsonObject? {
+        return this.document.get("leds")?.asObject();
+    }
+
+    // The MIDI channel the panel listens on.
+    public channel() -> int {
+        long? found = this.document.get("midi")?.asObject()?.get("channel")?.asLong();
+        if (found == null) {
+            return 0;
+        }
+        return found as int;
+    }
+
+    // Which controller each element's LED answers intensity on, in element order.
+    public controllers() -> int[] {
+        JsonArray? listed = this.leds()?.get("intensityControllers")?.asArray();
+        if (listed == null || listed.length() == 0) {
+            return [32, 33, 34, 35, 36, 37, 38, 39];
+        }
+        let out = new List<int>();
+        for (Json item in listed) {
+            long? value = item.asLong();
+            if (value != null) {
+                out.push(value as int);
+            }
+        }
+        return out.toArray();
+    }
+
+    // The intensity controller for `element`, or -1 when the layout names none there.
+    public controllerFor(int element) -> int {
+        int[] list = this.controllers();
+        if (element < 0 || element >= list.length) {
+            return -1;
+        }
+        return list[element];
+    }
+
+    // The element whose LED reports Discord's state.
+    public stateElement() -> int {
+        long? found = this.leds()?.get("stateElement")?.asLong();
+        if (found == null) {
+            return 0;
+        }
+        return found as int;
+    }
+
+    public liveColour() -> Rgb {
+        return this.colourAt("live", led.liveColour());
+    }
+
+    public mutedColour() -> Rgb {
+        return this.colourAt("muted", led.mutedColour());
+    }
+
+    public deafenedColour() -> Rgb {
+        return this.colourAt("deafened", led.deafenedColour());
+    }
+
+    // The gesture-to-action list, as written. Nothing reads it until MIDI input lands, but it is
+    // carried so the settings window has somewhere to edit it.
+    public mappings() -> JsonArray {
+        return this.document.get("mappings")?.asArray() ?? new JsonArray();
+    }
+
+    colourAt(string name, Rgb fallback) -> Rgb {
+        JsonArray? values = this.leds()?.get("colours")?.asObject()?.get(name)?.asArray();
+        if (values == null || values.length() < 3) {
+            return fallback;
+        }
+        long red = values.get(0).asLong() ?? (fallback.red as long);
+        long green = values.get(1).asLong() ?? (fallback.green as long);
+        long blue = values.get(2).asLong() ?? (fallback.blue as long);
+        return {red: red as int, green: green as int, blue: blue as int};
+    }
+
+    // Every key is present in a fresh file, so it can be edited by hand or by the settings window.
+    public static defaultDocument() -> JsonObject {
+        JsonObject document = new JsonObject();
+        document.set("version", JsonNumber.of(1));
+
+        JsonObject midi = new JsonObject();
+        midi.set("channel", JsonNumber.of(0));
+        document.set("midi", midi);
+
+        JsonObject leds = new JsonObject();
+        JsonArray controllers = new JsonArray();
+        for (int controller in [32, 33, 34, 35, 36, 37, 38, 39]) {
+            controllers.push(JsonNumber.of(controller as long));
+        }
+        leds.set("intensityControllers", controllers);
+        leds.set("stateElement", JsonNumber.of(0));
+
+        JsonObject colours = new JsonObject();
+        colours.set("live", triple(0, 183, 255));
+        colours.set("muted", triple(255, 0, 0));
+        colours.set("deafened", triple(255, 140, 0));
+        leds.set("colours", colours);
+        document.set("leds", leds);
+
+        JsonArray mappings = new JsonArray();
+        JsonObject press = new JsonObject();
+        press.set("control", new JsonString("encoder1"));
+        press.set("gesture", new JsonString("press"));
+        press.set("action", new JsonString("discord.toggleMute"));
+        mappings.push(press);
+        JsonObject held = new JsonObject();
+        held.set("control", new JsonString("encoder1"));
+        held.set("gesture", new JsonString("longPress"));
+        held.set("action", new JsonString("discord.toggleDeafen"));
+        mappings.push(held);
+        document.set("mappings", mappings);
+
+        return document;
+    }
+
+    public static load(Path file) -> Deck throws FileSystemError, JsonError {
+        JsonObject? object = (try Json.parse(try file.readText())).asObject();
+        if (object == null) {
+            throw new JsonError("the deck file must hold a JSON object", 0, 1, 1);
+        }
+        return new Deck(object);
+    }
+
+    public save(Path file) throws FileSystemError {
+        Path? directory = file.parent();
+        if (directory != null) {
+            try directory.createDirectories();
+        }
+        try file.writeTextAtomic(this.document.toString("  ") + "\n");
+    }
+}
+
+// The deck, read from disk. A missing file is written from the defaults first, so the program always
+// starts with a complete layout, and a file that cannot be read falls back to the defaults for this
+// run only.
+public loadOrCreateDeck() -> Deck {
+    Path file = deckFile();
+    if (!file.exists()) {
+        let fresh = new Deck(Deck.defaultDocument());
+        try fresh.save(file);
+        print("wrote a new deck file to {file}");
+        return fresh;
+    }
+    return try Deck.load(file);
+} catch (FileSystemError problem) {
+    eprint("could not use '{deckFile()}': {problem.message}");
+    return new Deck(Deck.defaultDocument());
+} catch (JsonError problem) {
+    eprint("could not read '{deckFile()}': {problem.message}");
+    return new Deck(Deck.defaultDocument());
+}
