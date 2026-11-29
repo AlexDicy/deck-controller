@@ -1,0 +1,72 @@
+// Per-application volume, through the native helper in tools/mixer.c.
+//
+// Windows exposes this only through WASAPI, and every WASAPI call is an indirect call through a COM
+// vtable slot — something this language cannot express — so this is the one place the project needs
+// native code. Everything here is a thin wrapper over three functions.
+import List from @std.collections.list;
+import @std.text.parse;
+
+external from mixer {
+    mix_list(byte[] buffer, int capacity) -> int;
+    mix_set_volume(string executable, int percent) -> int;
+    mix_set_mute(string executable, int mute) -> int;
+}
+
+// One audio session: the executable that owns it, its process, its level, and whether it is muted.
+export struct Session {
+    export const string name;
+    export const long pid;
+    export const int percent;
+    export const bool muted;
+}
+
+// Exactly `length` bytes of `data`, as text.
+textOf(byte[] data, long length) -> string {
+    byte[] exact = new byte[length];
+    for (long i = 0; i < length; i++) {
+        exact[i] = data[i];
+    }
+    return string.fromBytesLossy(exact);
+}
+
+// Every audio session on the default output device, one per process that owns sound. A level of -1
+// means the helper could not read it.
+export sessions() -> Session[] {
+    byte[] buffer = new byte[16384];
+    long written = mix_list(buffer, 16384) as long;
+    if (written <= 0) {
+        return [];
+    }
+    let found = new List<Session>();
+    for (string line in textOf(buffer, written).split("\n")) {
+        if (line.isEmpty()) {
+            continue;
+        }
+        string[] fields = line.split("\t");
+        if (fields.length < 4) {
+            continue;
+        }
+        long? pid = parse.parseLong(fields[1]);
+        long? percent = parse.parseLong(fields[2]);
+        long? muted = parse.parseLong(fields[3]);
+        if (pid == null || percent == null || muted == null) {
+            continue;
+        }
+        found.push({name: fields[0], pid: pid, percent: percent as int, muted: muted != 0});
+    }
+    return found.toArray();
+}
+
+// Sets the level, as a percentage, on every session whose executable matches, ignoring case. Returns
+// how many sessions changed, or -1 when they cannot be read at all.
+export setVolume(string executable, int percent) -> int {
+    return mix_set_volume(executable, percent);
+}
+
+// Mutes or unmutes every session whose executable matches.
+export setMute(string executable, bool mute) -> int {
+    if (mute) {
+        return mix_set_mute(executable, 1);
+    }
+    return mix_set_mute(executable, 0);
+}

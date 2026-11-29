@@ -1,3 +1,5 @@
 .ens/
 *.exe
 *.pdb
+*.obj
+*.lib

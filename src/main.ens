@@ -10,6 +10,8 @@ import LedDeck from led;
 import Rgb from led;
 import deck;
 import mqtt;
+import mixer;
+import Session from mixer;
 import ha;
 import @std.text.parse;
 import discord;
@@ -1690,6 +1692,62 @@ autostart() -> int {
     return 1;
 }
 
+// Lists every audio session, so a mapping can be written against the names Windows really reports.
+mixList() -> int {
+    let found = mixer.sessions();
+    if (found.length == 0) {
+        print("no audio sessions, or they could not be read");
+        return 1;
+    }
+    print("{found.length} session(s):");
+    for (Session session in found) {
+        print("  {session.name}  pid {session.pid}  {session.percent}%  muted={session.muted}");
+    }
+    return 0;
+}
+
+// Sets the level of every session belonging to one executable.
+mixSet() -> int {
+    let args = environment.arguments();
+    if (args.length < 3) {
+        print("usage: mix-set <executable> <percent>");
+        return 1;
+    }
+    long? percent = parse.parseLong(args[2]);
+    if (percent == null) {
+        print("usage: mix-set <executable> <percent>");
+        return 1;
+    }
+    int changed = mixer.setVolume(args[1], percent as int);
+    if (changed < 0) {
+        print("could not read the audio sessions");
+        return 1;
+    }
+    print("{changed} session(s) matching '{args[1]}' set to {percent}%");
+    return 0;
+}
+
+// Mutes or unmutes every session belonging to one executable.
+mixMute() -> int {
+    let args = environment.arguments();
+    if (args.length < 3) {
+        print("usage: mix-mute <executable> <0|1>");
+        return 1;
+    }
+    long? mute = parse.parseLong(args[2]);
+    if (mute == null) {
+        print("usage: mix-mute <executable> <0|1>");
+        return 1;
+    }
+    int changed = mixer.setMute(args[1], mute != 0);
+    if (changed < 0) {
+        print("could not read the audio sessions");
+        return 1;
+    }
+    print("{changed} session(s) matching '{args[1]}' set to muted={mute != 0}");
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -1722,6 +1780,9 @@ main() -> int {
         "led-set" -> ledSet(),
         "led-rgb" -> ledRgb(),
         "autostart" -> result = autostart(),
+        "mix-list" -> result = mixList(),
+        "mix-set" -> result = mixSet(),
+        "mix-mute" -> result = mixMute(),
         default -> {
             showConfigPath();
             probeMidi();

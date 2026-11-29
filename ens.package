@@ -7,4 +7,6 @@ package deck.controller {
     native ws2_32;
     native user32;
     native wininet;
+    native mixer;
+    native ole32;
 }
