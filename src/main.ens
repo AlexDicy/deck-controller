@@ -4,8 +4,10 @@ import StringBuilder from @std.text.stringbuilder;
 import Atomic from @std.tasks;
 import List from @std.collections.list;
 import config;
+import midi;
 import mqtt;
 import ha;
+import @std.text.parse;
 import discord;
 import Opcode from discord;
 import Message from discord;
@@ -1383,6 +1385,38 @@ runDaemon() -> int {
     return 0;
 }
 
+// Sweeps the LED intensity of one control up and down, so the panel can be watched. This is the only
+// way to verify the profile's receive side: the host's bytes either reach the element or they do not.
+// The default controller is 32, which is what the first encoder registers as "Auto".
+ledSweep() -> int {
+    let settings = config.loadOrCreate();
+    let args = environment.arguments();
+    long controller = 32;
+    if (args.length > 1) {
+        long? given = parse.parseLong(args[1]);
+        if (given != null) {
+            controller = given;
+        }
+    }
+    int channel = settings.deviceChannel();
+    print("sweeping controller {controller} on channel {channel}");
+
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    for (let percent in [0, 20, 40, 60, 80, 100, 80, 60, 40, 20, 0]) {
+        uint message = midi.controlChange(channel, controller as int, (percent * 127) / 100);
+        uint sent = midiOutShortMsg(handle, message);
+        print("  {percent}% -> midiOutShortMsg = {sent}");
+        Sleep(700);
+    }
+    print("midiOutClose = {midiOutClose(handle)}");
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -1408,6 +1442,7 @@ main() -> int {
         "discord-renew" -> discordRenew(),
         "discord-ha" -> discordHa(),
         "run" -> runDaemon(),
+        "led-sweep" -> ledSweep(),
         default -> {
             showConfigPath();
             probeMidi();
