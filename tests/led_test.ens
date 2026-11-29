@@ -10,6 +10,17 @@ test "a percentage becomes a control change value" {
     try testing.assertEqual(led.controlMessage(15, 32, 100), 0x7F20BF as uint);
 }
 
+test "an arbitrary colour becomes three control changes" {
+    uint[] white = led.rgbMessages(0, 0, 255, 0, 0);
+    try testing.assertEqual(white.length, 3);
+    // Controller 60 is red, 61 green, 62 blue, and 255 in becomes 127 out.
+    try testing.assertEqual(white[0], 0x7F3CB0 as uint);
+    try testing.assertEqual(white[1], 0x003DB0 as uint);
+    try testing.assertEqual(white[2], 0x003EB0 as uint);
+    uint[] second = led.rgbMessages(0, 1, 0, 0, 255);
+    try testing.assertEqual(second[2], 0x7F41B0 as uint);
+}
+
 test "a palette index becomes a control change on its own controller" {
     // 48 is the first palette controller, and the index is the value byte.
     try testing.assertEqual(led.paletteMessage(0, 0, 1), 0x0130B0 as uint);

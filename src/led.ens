@@ -19,6 +19,17 @@ export controlMessage(int channel, int controller, int percent) -> uint {
     return midi.controlChange(channel, controller, scaled as int);
 }
 
+// The three messages that set one element's LED to an arbitrary colour. MIDI values are seven bits,
+// so each channel is scaled to 0..127 here and the profile doubles it back to 0..255.
+export rgbMessages(int channel, int element, int red, int green, int blue) -> uint[] {
+    let messages = new List<uint>();
+    int first = 60 + element * 3;
+    messages.push(midi.controlChange(channel, first, ((red * 127) / 255) as int));
+    messages.push(midi.controlChange(channel, first + 1, ((green * 127) / 255) as int));
+    messages.push(midi.controlChange(channel, first + 2, ((blue * 127) / 255) as int));
+    return messages.toArray();
+}
+
 // The message that names a palette entry for one element's LED. The profile holds the palette and the
 // colour stops behind it; the host only names an index, which keeps colour out of the MIDI channel's
 // limited range.

@@ -1229,6 +1229,8 @@ runDaemon() -> int {
         return 1;
     }
 
+    int brightness = 100;
+    int channel = settings.deviceChannel();
     int running = 1;
     while (running == 1) {
         long sock = socket(2, 1, 0);
@@ -1306,6 +1308,7 @@ runDaemon() -> int {
         bool deafened = discord.dataFlag(current ?? "", "deaf", false);
         publishSwitch(sock, muteState, muted);
         publishSwitch(sock, deafState, deafened);
+        showDiscordState(midi, channel, muted, deafened, brightness);
         log("discord: connected, mute={muted} deaf={deafened}");
 
         bool alive = true;
@@ -1346,10 +1349,12 @@ runDaemon() -> int {
                     } else if (topic == brightnessTopic) {
                         long? percent = parse.parseLong(payload);
                         if (percent != null) {
+                            brightness = percent as int;
                             if (midi != null) {
-                                sendAll(midi, leds.setAll(percent as int));
+                                sendAll(midi, leds.setAll(brightness));
+                                showDiscordState(midi, channel, muted, deafened, brightness);
                             }
-                            log("led: every LED to {percent}%");
+                            log("led: every LED to {brightness}%");
                         }
                     } else if (topic == ledTopic) {
                         if (midi != null) {
@@ -1380,6 +1385,7 @@ runDaemon() -> int {
                     }
                     publishSwitch(sock, muteState, muted);
                     publishSwitch(sock, deafState, deafened);
+                    showDiscordState(midi, channel, muted, deafened, brightness);
                     log("discord: now mute={muted} deaf={deafened} (published)");
                 }
             }
@@ -1412,7 +1418,8 @@ runDaemon() -> int {
                             deafened = nowDeaf;
                             publishSwitch(sock, muteState, muted);
                             publishSwitch(sock, deafState, deafened);
-                            print("discord -> ha: mute={muted} deaf={deafened}");
+                            showDiscordState(midi, channel, muted, deafened, brightness);
+                            log("discord -> ha: mute={muted} deaf={deafened}");
                         }
                     }
                     offset = offset + message.size;
@@ -1521,6 +1528,40 @@ ledScan() -> int {
     return 0;
 }
 
+// What the profile's `midi rx` event needs, in the form that worked. The rx event supplies `event`
+// as [channel, command, param1, param2], and the body is used directly — no function wrapper.
+//
+//   local cmd, p1, p2 = event[2], event[3], event[4]
+//   if cmd == 176 and p1 >= 48 and p1 <= 55 then
+//     local palette = { {0,183,255}, {255,0,0}, {255,140,0}, {0,0,0} }
+//     local c = palette[p2 + 1]
+//     local e = p1 - 48
+//     led_color(e, 2, c[1], c[2], c[3])
+//     led_value(e, 2, 100)
+//   end
+
+// The palette index for the encoder that reports Discord's state. The profile holds the colours:
+// 0 live, 1 muted, 2 deafened, 3 off.
+paletteIndexFor(bool muted, bool deafened) -> int {
+    if (deafened) {
+        return 2;
+    }
+    if (muted) {
+        return 1;
+    }
+    return 0;
+}
+
+// Repaints the state encoder. The profile sets its own intensity when it applies a colour, so the
+// level Home Assistant asked for is sent again straight afterwards.
+showDiscordState(HMIDIOUT? handle, int channel, bool muted, bool deafened, int brightness) {
+    if (handle == null) {
+        return;
+    }
+    sendAll(handle, [led.paletteMessage(channel, 0, paletteIndexFor(muted, deafened))]);
+    sendAll(handle, [led.controlMessage(channel, 32, brightness)]);
+}
+
 // Sets one controller's LED and leaves it there, so the change can be seen without racing a sweep.
 ledSet() -> int {
     let settings = config.loadOrCreate();
@@ -1580,6 +1621,40 @@ ledColor() -> int {
     return 0;
 }
 
+// Sets one element's LED to an arbitrary RGB colour.
+ledRgb() -> int {
+    let settings = config.loadOrCreate();
+    let args = environment.arguments();
+    if (args.length < 5) {
+        print("usage: led-rgb <element> <red> <green> <blue>");
+        return 1;
+    }
+    long? elementValue = parse.parseLong(args[1]);
+    long? redValue = parse.parseLong(args[2]);
+    long? greenValue = parse.parseLong(args[3]);
+    long? blueValue = parse.parseLong(args[4]);
+    if (elementValue == null || redValue == null || greenValue == null || blueValue == null) {
+        print("usage: led-rgb <element> <red> <green> <blue>");
+        return 1;
+    }
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    uint[] messages = led.rgbMessages(settings.deviceChannel(), elementValue as int,
+        redValue as int, greenValue as int, blueValue as int);
+    sendAll(handle, messages);
+    // The colour only shows once an intensity follows it.
+    sendAll(handle,
+        [led.controlMessage(settings.deviceChannel(), 32 + (elementValue as int), 100)]);
+    print("element {elementValue} -> rgb({redValue}, {greenValue}, {blueValue})");
+    Sleep(300);
+    midiOutClose(handle);
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -1610,6 +1685,7 @@ main() -> int {
         "led-scan" -> ledScan(),
         "led-set" -> ledSet(),
         "led-color" -> ledColor(),
+        "led-rgb" -> ledRgb(),
         default -> {
             showConfigPath();
             probeMidi();
