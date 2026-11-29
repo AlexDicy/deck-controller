@@ -87,6 +87,22 @@ export eventConfig(string name, string uniqueId, string base, string objectId, s
     return config.toString();
 }
 
+// A `switch` entity: Home Assistant shows it, can turn it on and off, and sees the state. This is
+// what the mute and deafen toggles are.
+export switchConfig(string name, string uniqueId, string base, string objectId, string payloadOn,
+                    string payloadOff, JsonObject device) -> string {
+    JsonObject config = new JsonObject();
+    config.set("name", new JsonString(name));
+    config.set("unique_id", new JsonString(uniqueId));
+    config.set("state_topic", new JsonString(stateTopic(base, objectId)));
+    config.set("command_topic", new JsonString(commandTopic(base, objectId)));
+    config.set("payload_on", new JsonString(payloadOn));
+    config.set("payload_off", new JsonString(payloadOff));
+    availability(config, base);
+    config.set("device", device);
+    return config.toString();
+}
+
 // A read-only `sensor`, for a control that is only ever reported.
 export sensorConfig(string name, string uniqueId, string base, string objectId,
                     JsonObject device) -> string {

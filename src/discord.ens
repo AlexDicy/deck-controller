@@ -151,21 +151,27 @@ export struct Message {
 
 // Reads the frame at the start of `data`, or null when the bytes so far are short of a whole one.
 export readMessage(byte[] data, long length) -> Message? {
-    if (length < 8) {
+    return readMessageAt(data, 0, length);
+}
+
+// The same, for the frame starting at `offset`, which is how a buffer holding more than one frame is
+// walked.
+export readMessageAt(byte[] data, long offset, long length) -> Message? {
+    if (length - offset < 8) {
         return null;
     }
     long opcode = 0;
     long size = 0;
     for (long i = 0; i < 4; i++) {
-        opcode = opcode | ((data[i] as long) << (8 * i));
-        size = size | ((data[4 + i] as long) << (8 * i));
+        opcode = opcode | ((data[offset + i] as long) << (8 * i));
+        size = size | ((data[offset + 4 + i] as long) << (8 * i));
     }
-    if (8 + size > length) {
+    if (offset + 8 + size > length) {
         return null;
     }
     byte[] body = new byte[size];
     for (long i = 0; i < size; i++) {
-        body[i] = data[8 + i];
+        body[i] = data[offset + 8 + i];
     }
     return {
         opcode: (opcode as int) as? Opcode,

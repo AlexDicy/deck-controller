@@ -214,6 +214,28 @@ export isKind(Frame frame, PacketKind expected) -> bool {
     return frame.kind == expected;
 }
 
+// The topic a PUBLISH body names.
+export publishTopic(byte[] body) -> string? {
+    return readString(body, 0);
+}
+
+// The payload a PUBLISH body carries, which is everything after the topic.
+export publishPayload(byte[] body) -> string {
+    string? topic = readString(body, 0);
+    if (topic == null) {
+        return "";
+    }
+    long offset = 2 + topic.toBytes().length;
+    if (offset > body.length) {
+        return "";
+    }
+    byte[] raw = new byte[body.length - offset];
+    for (long i = 0; i < raw.length; i++) {
+        raw[i] = body[offset + i];
+    }
+    return string.fromBytesLossy(raw);
+}
+
 // The two-byte-length string at `offset` inside `body`, or null when it does not fit. Text that is
 // not valid UTF-8 comes back with the offending bytes replaced rather than failing the read.
 export readString(byte[] body, long offset) -> string? {

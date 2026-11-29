@@ -994,6 +994,183 @@ discordRenew() -> int {
     return 1;
 }
 
+// Publishes one switch's state, retained, so Home Assistant keeps it across a restart.
+publishSwitch(long sock, string topic, bool on) {
+    string payload = on ? "ON" : "OFF";
+    byte[] packet = mqtt.publishText(topic, payload, true);
+    send(sock, packet, packet.length as int, 0);
+}
+
+// The Discord <-> Home Assistant bridge: mute and deafen appear as switches in Home Assistant, can
+// be turned there, and their state is published back. Bounded so it can be exercised from the
+// console; the daemon runs the same loop without a bound.
+discordHa() -> int {
+    int iterations = 5;
+    let settings = config.loadOrCreate();
+    string host = settings.mqttHost();
+    string base = settings.mqttBaseTopic();
+    string prefix = settings.mqttDiscoveryPrefix();
+    string node = "ef44";
+    if (host.isEmpty()) {
+        print("no mqtt.host in the configuration");
+        return 1;
+    }
+    JsonObject device = ha.deviceBlock(settings.deviceName(), node);
+
+    // Home Assistant's side: one connection, retained discovery, one wildcard subscription.
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long sock = socket(2, 1, 0);
+    string service = settings.mqttPort().toString();
+    if (WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0) == 0) {
+        print("could not reach the broker, err={WSAGetLastError()}");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    byte[] receiveTimeout = new byte[4];
+    receiveTimeout[0] = 0xD0;
+    receiveTimeout[1] = 0x07;
+    setsockopt(sock, 0xFFFF, 0x1006, receiveTimeout, 4);
+
+    let incoming = new byte[8192];
+    byte[] hello = mqtt.connect(settings.mqttClientId(), settings.mqttUsername(),
+        settings.mqttPassword(), settings.mqttKeepAliveSeconds() as long);
+    send(sock, hello, hello.length as int, 0);
+    long firstSize = recv(sock, incoming, 8192, 0) as long;
+    Frame? connack = mqtt.readFrame(incoming, firstSize);
+    if (connack == null || mqtt.connectResult(connack) != ConnectResult.Accepted) {
+        print("the broker refused the connection");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    print("mqtt: connected to {host}");
+
+    byte[] mutePacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "mute"),
+        ha.switchConfig("Mute", "ef44_mute", base, "mute", "ON", "OFF", device), true);
+    byte[] deafPacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "deaf"),
+        ha.switchConfig("Deafen", "ef44_deaf", base, "deaf", "ON", "OFF", device), true);
+    send(sock, mutePacket, mutePacket.length as int, 0);
+    send(sock, deafPacket, deafPacket.length as int, 0);
+    byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
+    send(sock, online, online.length as int, 0);
+    print("ha: published the mute and deafen switches, and availability");
+
+    byte[] subscribePacket = mqtt.subscribe(1, base + "/+/set");
+    send(sock, subscribePacket, subscribePacket.length as int, 0);
+    string muteTopic = ha.commandTopic(base, "mute");
+    string deafTopic = ha.commandTopic(base, "deaf");
+    print("ha: listening on {base}/+/set");
+
+    // Discord's side, authenticated from the token already in the configuration.
+    string token = settings.discordAccessToken();
+    if (token.isEmpty()) {
+        print("no discord.accessToken; run 'discord-connect' first");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? helloReply = discordRoundTrip(pipe, discord.handshake(settings.discordClientId()), 200);
+    print("discord: handshake -> '{discord.eventOf(helloReply ?? "")}'");
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "br-auth"), 100);
+    print("discord: authenticate -> '{discord.eventOf(authenticated ?? "")}'");
+
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("br-get"), 100);
+    bool muted = discord.dataFlag(current ?? "", "mute", false);
+    bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+    publishSwitch(sock, ha.stateTopic(base, "mute"), muted);
+    publishSwitch(sock, ha.stateTopic(base, "deaf"), deafened);
+    print("state: mute={muted} deaf={deafened} (published)");
+
+    // Prove the command path without changing anything audibly: send the value already in force.
+    string echo = muted ? "ON" : "OFF";
+    byte[] selfCommand = mqtt.publishText(muteTopic, echo, false);
+    send(sock, selfCommand, selfCommand.length as int, 0);
+    print("sent an idempotent command to {muteTopic}: '{echo}'");
+
+    for (int round = 0; round < iterations; round++) {
+        bool changed = false;
+        byte[] buffer = new byte[4096];
+        int got = recv(sock, buffer, 4096, 0);
+        if (got > 0) {
+            for (Frame frame in framesIn(buffer, got as long)) {
+                if (!mqtt.isKind(frame, PacketKind.Publish)) {
+                    continue;
+                }
+                string topic = mqtt.publishTopic(frame.body) ?? "";
+                string payload = mqtt.publishPayload(frame.body);
+                if (topic == muteTopic) {
+                    muted = payload == "ON";
+                    print("ha -> discord: mute={muted}");
+                    changed = true;
+                } else if (topic == deafTopic) {
+                    deafened = payload == "ON";
+                    print("ha -> discord: deaf={deafened}");
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            JsonObject wanted = new JsonObject();
+            wanted.set("mute", new JsonBool(muted));
+            wanted.set("deaf", new JsonBool(deafened));
+            string? applied = discordRoundTrip(pipe, discord.setVoiceSettings(wanted, "br-set"), 60);
+            if (discord.eventOf(applied ?? "") == "ERROR") {
+                print("discord refused the change: {applied ?? ""}");
+            }
+            publishSwitch(sock, ha.stateTopic(base, "mute"), muted);
+            publishSwitch(sock, ha.stateTopic(base, "deaf"), deafened);
+        }
+        // Updates Discord volunteered, such as someone muting with the keyboard.
+        uint available = 0;
+        PeekNamedPipe(pipe, 0, 0, 0, out available, 0);
+        if (available > 0) {
+            byte[] reply = new byte[8192];
+            uint read = 0;
+            ReadFile(pipe, reply, 8192, out read, null);
+            long offset = 0;
+            while (offset < (read as long)) {
+                Message? message = discord.readMessageAt(reply, offset, read as long);
+                if (message == null) {
+                    break;
+                }
+                if (discord.eventOf(message.payload) == "VOICE_SETTINGS_UPDATE") {
+                    bool nowMuted = discord.dataFlag(message.payload, "mute", muted);
+                    bool nowDeaf = discord.dataFlag(message.payload, "deaf", deafened);
+                    if (nowMuted != muted || nowDeaf != deafened) {
+                        muted = nowMuted;
+                        deafened = nowDeaf;
+                        publishSwitch(sock, ha.stateTopic(base, "mute"), muted);
+                        publishSwitch(sock, ha.stateTopic(base, "deaf"), deafened);
+                        print("discord -> ha: mute={muted} deaf={deafened}");
+                    }
+                }
+                offset = offset + message.size;
+            }
+        }
+    }
+
+    byte[] goodbye = mqtt.disconnect();
+    send(sock, goodbye, 2, 0);
+    CloseHandle(pipe);
+    closesocket(sock);
+    WSACleanup();
+    print("bridge: finished");
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -1017,6 +1194,7 @@ main() -> int {
         "discord-connect" -> discordConnect(),
         "discord-token-shape" -> discordTokenShape(),
         "discord-renew" -> discordRenew(),
+        "discord-ha" -> discordHa(),
         default -> {
             showConfigPath();
             probeMidi();
