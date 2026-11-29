@@ -4,6 +4,7 @@ import StringBuilder from @std.text.stringbuilder;
 import Atomic from @std.tasks;
 import config;
 import mqtt;
+import ha;
 import Frame from mqtt;
 import PacketKind from mqtt;
 import ConnectResult from mqtt;
@@ -49,6 +50,8 @@ external from ws2_32 {
     listen(long sock, int backlog) -> int;
     accept(long sock, long address, long length) -> long;
     connect(long sock, byte[] name, int nameLength) -> int;
+    WSAConnectByNameA(long sock, string node, string service, long localLength, long localAddress,
+                      long remoteLength, long remoteAddress, long timeout, long reserved) -> int;
     send(long sock, byte[] buffer, int length, int flags) -> int;
     recv(long sock, byte[] buffer, int length, int flags) -> int;
     closesocket(long sock) -> int;
@@ -278,16 +281,20 @@ mqttSelfTest() -> int {
         print("ok: CONNACK accepted");
     }
 
-    // 2. A retained discovery PUBLISH, which is what Home Assistant has to see first.
-    byte[] discovery = mqtt.publishText("homeassistant/number/ef44/encoder1/config",
-        "\{\"name\": \"Encoder 1\"\}", true);
+    // 2. The Home Assistant discovery payload, retained, which is what has to arrive first.
+    string payload = ha.numberConfig("Encoder 1", "ef44_encoder1", "ef44", "encoder1",
+        0, 127, 1, "slider", ha.deviceBlock("EF44", "ef44"));
+    string topic = ha.discoveryTopic("homeassistant", "number", "ef44", "encoder1");
+    byte[] discovery = mqtt.publishText(topic, payload, true);
     send(client, discovery, discovery.length as int, 0);
     long discoverySize = recv(broker, fromClient, 1024, 0) as long;
-    if (discoverySize < 3 || (fromClient[0] & 0x0F) != (0x01 as byte)) {
+    Frame? announced = mqtt.readFrame(fromClient, discoverySize);
+    if (discoverySize < 3 || (fromClient[0] & 0x0F) != (0x01 as byte) || announced == null
+            || mqtt.readString(announced.body, 0) != topic) {
         failures = failures + 1;
-        print("FAIL: the retained bit was not set");
+        print("FAIL: the discovery payload did not arrive intact");
     } else {
-        print("ok: retained PUBLISH, {discoverySize} bytes");
+        print("ok: retained discovery PUBLISH, {discoverySize} bytes");
     }
 
     // 3. PINGREQ, answered by a PINGRESP.
@@ -324,6 +331,87 @@ mqttSelfTest() -> int {
     return failures;
 }
 
+// A real broker over the internet, so the packets are exercised against something that is not our
+// own stub. Port 1883 of test.mosquitto.org is its open anonymous listener. The name is resolved
+// and the connection made by WSAConnectByNameA, since a hostent cannot be walked through the FFI.
+mqttLiveTest() -> int {
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long sock = socket(2, 1, 0);
+    int connected = WSAConnectByNameA(sock, "test.mosquitto.org", "1883", 0, 0, 0, 0, 0, 0);
+    print("WSAConnectByNameA(test.mosquitto.org:1883) = {connected} (nonzero is success)");
+    if (connected == 0) {
+        print("could not reach the broker, err={WSAGetLastError()}");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    let incoming = new byte[4096];
+    int failures = 0;
+
+    // 1. CONNECT, and the broker's answer.
+    byte[] hello = mqtt.connect("ef44-deck-selftest", "", "", 30);
+    send(sock, hello, hello.length as int, 0);
+    long first = recv(sock, incoming, 4096, 0) as long;
+    Frame? connack = mqtt.readFrame(incoming, first);
+    if (connack == null || !mqtt.isKind(connack, PacketKind.ConnAck)
+            || mqtt.connectResult(connack) != ConnectResult.Accepted) {
+        failures = failures + 1;
+        print("FAIL: the broker did not accept the connection");
+    } else {
+        print("ok: the broker accepted the connection");
+    }
+
+    // 2. SUBSCRIBE, and its acknowledgement.
+    string topic = "deckcontroller/selftest/roundtrip";
+    byte[] sub = mqtt.subscribe(1, topic);
+    send(sock, sub, sub.length as int, 0);
+    long subackSize = recv(sock, incoming, 4096, 0) as long;
+    Frame? suback = mqtt.readFrame(incoming, subackSize);
+    if (suback == null || !mqtt.isKind(suback, PacketKind.SubAck)
+            || suback.body.length < 3 || suback.body[2] != (0x00 as byte)) {
+        failures = failures + 1;
+        print("FAIL: no SUBACK at quality of service zero");
+    } else {
+        print("ok: SUBACK at quality of service zero");
+    }
+
+    // 3. PUBLISH, then the same message coming back from the broker.
+    byte[] publishPacket = mqtt.publishText(topic, "hello", false);
+    send(sock, publishPacket, publishPacket.length as int, 0);
+    long deliveredSize = recv(sock, incoming, 4096, 0) as long;
+    Frame? delivered = mqtt.readFrame(incoming, deliveredSize);
+    if (delivered == null || !mqtt.isKind(delivered, PacketKind.Publish)
+            || mqtt.readString(delivered.body, 0) != topic) {
+        failures = failures + 1;
+        print("FAIL: the published message did not come back");
+    } else {
+        print("ok: the published message came back from the broker");
+    }
+
+    // 4. PINGREQ, and its answer.
+    byte[] ping = mqtt.pingRequest();
+    send(sock, ping, 2, 0);
+    long pongSize = recv(sock, incoming, 4096, 0) as long;
+    Frame? pong = mqtt.readFrame(incoming, pongSize);
+    if (pong == null || !mqtt.isKind(pong, PacketKind.PingResp)) {
+        failures = failures + 1;
+        print("FAIL: no PINGRESP");
+    } else {
+        print("ok: PINGRESP");
+    }
+
+    byte[] goodbye = mqtt.disconnect();
+    send(sock, goodbye, 2, 0);
+    closesocket(sock);
+    WSACleanup();
+    print("mqtt live self-test: {failures} failure(s)");
+    return failures;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -339,6 +427,7 @@ main() -> int {
         "open" -> probeOpenOut(),
         "sysex" -> probeSysex(),
         "mqtt-selftest" -> mqttSelfTest(),
+        "mqtt-live" -> mqttLiveTest(),
         default -> {
             showConfigPath();
             probeMidi();

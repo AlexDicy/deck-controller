@@ -1,0 +1,105 @@
+// Home Assistant MQTT discovery: the retained config payloads that make the EF44 appear as one
+// device with an entity per control. Nothing here talks to a broker; it builds the text.
+//
+// The form is single-component discovery, so the component lives in the topic
+// (`<prefix>/<component>/<nodeId>/<objectId>/config`) and no `platform` key is needed.
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonBool from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+
+// The topic a discovery payload is published to. It is retained, so Home Assistant sees it after a
+// restart, and it must be published with the retain flag.
+export discoveryTopic(string prefix, string component, string nodeId, string objectId) -> string {
+    return prefix + "/" + component + "/" + nodeId + "/" + objectId + "/config";
+}
+
+// Where an entity reports its value.
+export stateTopic(string base, string objectId) -> string {
+    return base + "/" + objectId + "/state";
+}
+
+// Where an entity takes commands from Home Assistant.
+export commandTopic(string base, string objectId) -> string {
+    return base + "/" + objectId + "/set";
+}
+
+// Whether the deck is running, so Home Assistant greys the entities out when it is not.
+export availabilityTopic(string base) -> string {
+    return base + "/status";
+}
+
+// The device every entity is tied to, so they group into one entry in the device registry. The
+// `unique_id` on each entity is what makes this apply at all.
+export deviceBlock(string name, string identifier) -> JsonObject {
+    JsonObject device = new JsonObject();
+    device.set("name", new JsonString(name));
+    JsonArray identifiers = new JsonArray();
+    identifiers.push(new JsonString(identifier));
+    device.set("identifiers", identifiers);
+    device.set("manufacturer", new JsonString("Intech Studio"));
+    device.set("model", new JsonString("EF44"));
+    return device;
+}
+
+// The availability block every entity carries, pointing at the deck's own status topic.
+availability(JsonObject config, string base) {
+    config.set("availability_topic", new JsonString(availabilityTopic(base)));
+    config.set("payload_available", new JsonString("online"));
+    config.set("payload_not_available", new JsonString("offline"));
+}
+
+// A `number` entity: read and write, which is what a fader or an encoder's running total is.
+// `mode` is "slider", "box" or "auto".
+export numberConfig(string name, string uniqueId, string base, string objectId, long minimum,
+                    long maximum, long step, string mode, JsonObject device) -> string {
+    JsonObject config = new JsonObject();
+    config.set("name", new JsonString(name));
+    config.set("unique_id", new JsonString(uniqueId));
+    config.set("state_topic", new JsonString(stateTopic(base, objectId)));
+    config.set("command_topic", new JsonString(commandTopic(base, objectId)));
+    config.set("min", JsonNumber.of(minimum));
+    config.set("max", JsonNumber.of(maximum));
+    config.set("step", JsonNumber.of(step));
+    config.set("mode", new JsonString(mode));
+    availability(config, base);
+    config.set("device", device);
+    return config.toString();
+}
+
+// An `event` entity: a momentary press, which is what a button is. Events are stateless, so there
+// is a state topic to report to and no command topic.
+export eventConfig(string name, string uniqueId, string base, string objectId, string[] eventTypes,
+                   JsonObject device) -> string {
+    JsonObject config = new JsonObject();
+    config.set("name", new JsonString(name));
+    config.set("unique_id", new JsonString(uniqueId));
+    config.set("state_topic", new JsonString(stateTopic(base, objectId)));
+    JsonArray types = new JsonArray();
+    for (string type in eventTypes) {
+        types.push(new JsonString(type));
+    }
+    config.set("event_types", types);
+    availability(config, base);
+    config.set("device", device);
+    return config.toString();
+}
+
+// A read-only `sensor`, for a control that is only ever reported.
+export sensorConfig(string name, string uniqueId, string base, string objectId,
+                    JsonObject device) -> string {
+    JsonObject config = new JsonObject();
+    config.set("name", new JsonString(name));
+    config.set("unique_id", new JsonString(uniqueId));
+    config.set("state_topic", new JsonString(stateTopic(base, objectId)));
+    availability(config, base);
+    config.set("device", device);
+    return config.toString();
+}
+
+// The payload that marks the deck offline, published on a clean shutdown.
+export offlinePayload() -> string {
+    return "offline";
+}

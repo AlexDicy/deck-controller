@@ -1,0 +1,81 @@
+import @std.testing;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonError from @std.json;
+import JsonObject from @std.json;
+import ha;
+
+// The payload parsed back, or an empty object when it is not JSON at all.
+parsed(string text) -> JsonObject {
+    return (try Json.parse(text)).asObject() ?? new JsonObject();
+} catch (JsonError unreadable) {
+    return new JsonObject();
+}
+
+test "the discovery topic follows the single component form" {
+    try testing.assertEqual(ha.discoveryTopic("homeassistant", "number", "ef44", "encoder1"),
+        "homeassistant/number/ef44/encoder1/config");
+    try testing.assertEqual(ha.discoveryTopic("ha", "event", "deck", "button1"),
+        "ha/event/deck/button1/config");
+}
+
+test "the state, command and availability topics are built from the base" {
+    try testing.assertEqual(ha.stateTopic("ef44", "fader1"), "ef44/fader1/state");
+    try testing.assertEqual(ha.commandTopic("ef44", "fader1"), "ef44/fader1/set");
+    try testing.assertEqual(ha.availabilityTopic("ef44"), "ef44/status");
+}
+
+test "a number payload carries every key Home Assistant needs" {
+    JsonObject device = ha.deviceBlock("EF44", "ef44");
+    JsonObject config = parsed(ha.numberConfig("Fader 1", "ef44_fader1", "ef44", "fader1",
+        0, 127, 1, "slider", device));
+    try testing.assertEqual(config.get("name")?.asString(), "Fader 1");
+    try testing.assertEqual(config.get("unique_id")?.asString(), "ef44_fader1");
+    try testing.assertEqual(config.get("state_topic")?.asString(), "ef44/fader1/state");
+    try testing.assertEqual(config.get("command_topic")?.asString(), "ef44/fader1/set");
+    try testing.assertEqual(config.get("min")?.asLong(), 0L);
+    try testing.assertEqual(config.get("max")?.asLong(), 127L);
+    try testing.assertEqual(config.get("step")?.asLong(), 1L);
+    try testing.assertEqual(config.get("mode")?.asString(), "slider");
+    try testing.assertEqual(config.get("availability_topic")?.asString(), "ef44/status");
+    try testing.assertTrue(config.get("device") != null);
+}
+
+test "an event payload lists its event types and has no command topic" {
+    JsonObject device = ha.deviceBlock("EF44", "ef44");
+    JsonObject config = parsed(ha.eventConfig("Button 1", "ef44_button1", "ef44", "button1",
+        ["press", "release"], device));
+    try testing.assertEqual(config.get("state_topic")?.asString(), "ef44/button1/state");
+    try testing.assertTrue(config.get("command_topic") == null);
+    JsonArray? types = config.get("event_types")?.asArray();
+    if (types == null) {
+        try testing.assertTrue(false);
+    } else {
+        try testing.assertEqual(types.length(), 2);
+        try testing.assertEqual(types.get(0).asString() ?? "", "press");
+        try testing.assertEqual(types.get(1).asString() ?? "", "release");
+    }
+}
+
+test "the device block groups the entities under one identifier" {
+    JsonObject device = parsed(ha.deviceBlock("EF44", "ef44").toString());
+    try testing.assertEqual(device.get("name")?.asString(), "EF44");
+    try testing.assertEqual(device.get("manufacturer")?.asString(), "Intech Studio");
+    try testing.assertEqual(device.get("model")?.asString(), "EF44");
+    JsonArray? identifiers = device.get("identifiers")?.asArray();
+    if (identifiers == null) {
+        try testing.assertTrue(false);
+    } else {
+        try testing.assertEqual(identifiers.length(), 1);
+        try testing.assertEqual(identifiers.get(0).asString() ?? "", "ef44");
+    }
+}
+
+test "the payload is one line of valid JSON" {
+    JsonObject device = ha.deviceBlock("EF44", "ef44");
+    string text = ha.numberConfig("Fader 1", "ef44_fader1", "ef44", "fader1", 0, 127, 1,
+        "slider", device);
+    try testing.assertTrue(!text.contains("\n"));
+    try testing.assertTrue(text.startsWith("\{"));
+    try testing.assertTrue(text.endsWith("\}"));
+}
