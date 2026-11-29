@@ -3,6 +3,10 @@ import @std.environment;
 import StringBuilder from @std.text.stringbuilder;
 import Atomic from @std.tasks;
 import config;
+import mqtt;
+import Frame from mqtt;
+import PacketKind from mqtt;
+import ConnectResult from mqtt;
 import Path from @std.fs;
 
 external type HMIDIOUT;
@@ -41,7 +45,12 @@ external from ws2_32 {
     WSAStartup(ushort version, byte[] data) -> int;
     WSAGetLastError() -> int;
     socket(int family, int type, int protocol) -> long;
+    bind(long sock, byte[] name, int nameLength) -> int;
+    listen(long sock, int backlog) -> int;
+    accept(long sock, long address, long length) -> long;
     connect(long sock, byte[] name, int nameLength) -> int;
+    send(long sock, byte[] buffer, int length, int flags) -> int;
+    recv(long sock, byte[] buffer, int length, int flags) -> int;
     closesocket(long sock) -> int;
     WSACleanup() -> int;
 }
@@ -204,6 +213,117 @@ probeSysex() {
     print("midiOutClose = {midiOutClose(handle)}");
 }
 
+// A sockaddr_in for 127.0.0.1 on `port`, sixteen bytes.
+loopback(int port) -> byte[] {
+    byte[] address = new byte[16];
+    address[0] = 2;
+    address[1] = 0;
+    address[2] = ((port >> 8) & 0xFF) as byte;
+    address[3] = (port & 0xFF) as byte;
+    address[4] = 127;
+    address[5] = 0;
+    address[6] = 0;
+    address[7] = 1;
+    return address;
+}
+
+// Drives the MQTT packets over a real loopback connection against a stub broker, so the encoder,
+// the parser and the socket layer are all exercised together with nothing outside this machine.
+mqttSelfTest() -> int {
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long listener = socket(2, 1, 0);
+    byte[] address = loopback(18830);
+    int bound = bind(listener, address, 16);
+    int listening = listen(listener, 1);
+    long client = socket(2, 1, 0);
+    int connected = connect(client, address, 16);
+    long broker = accept(listener, 0, 0);
+    print("listener={listener} bind={bound} listen={listening}");
+    print("client={client} connect={connected} broker={broker}");
+    if (connected != 0 || broker == -1) {
+        print("loopback failed, err={WSAGetLastError()}");
+        closesocket(client);
+        closesocket(listener);
+        WSACleanup();
+        return 1;
+    }
+
+    let fromClient = new byte[1024];
+    let fromBroker = new byte[1024];
+    int failures = 0;
+
+    // 1. CONNECT, answered by a CONNACK that accepts.
+    byte[] connectPacket = mqtt.connect("ef44-deck", "", "", 30);
+    send(client, connectPacket, connectPacket.length as int, 0);
+    long connectSize = recv(broker, fromClient, 1024, 0) as long;
+    if (connectSize < 2 || fromClient[0] != (0x10 as byte)) {
+        failures = failures + 1;
+        print("FAIL: the broker did not read a CONNECT");
+    } else {
+        print("ok: CONNECT, {connectSize} bytes");
+    }
+    byte[] connack = [0x20, 0x02, 0x00, 0x00];
+    send(broker, connack, 4, 0);
+    long connackSize = recv(client, fromBroker, 1024, 0) as long;
+    Frame? accepted = mqtt.readFrame(fromBroker, connackSize);
+    if (accepted == null || !mqtt.isKind(accepted, PacketKind.ConnAck)
+            || mqtt.connectResult(accepted) != ConnectResult.Accepted) {
+        failures = failures + 1;
+        print("FAIL: no accepting CONNACK");
+    } else {
+        print("ok: CONNACK accepted");
+    }
+
+    // 2. A retained discovery PUBLISH, which is what Home Assistant has to see first.
+    byte[] discovery = mqtt.publishText("homeassistant/number/ef44/encoder1/config",
+        "\{\"name\": \"Encoder 1\"\}", true);
+    send(client, discovery, discovery.length as int, 0);
+    long discoverySize = recv(broker, fromClient, 1024, 0) as long;
+    if (discoverySize < 3 || (fromClient[0] & 0x0F) != (0x01 as byte)) {
+        failures = failures + 1;
+        print("FAIL: the retained bit was not set");
+    } else {
+        print("ok: retained PUBLISH, {discoverySize} bytes");
+    }
+
+    // 3. PINGREQ, answered by a PINGRESP.
+    byte[] ping = mqtt.pingRequest();
+    send(client, ping, 2, 0);
+    long pingSize = recv(broker, fromClient, 1024, 0) as long;
+    byte[] pingresp = [0xD0, 0x00];
+    send(broker, pingresp, 2, 0);
+    long pongSize = recv(client, fromBroker, 1024, 0) as long;
+    Frame? pong = mqtt.readFrame(fromBroker, pongSize);
+    if (pingSize != 2 || pong == null || !mqtt.isKind(pong, PacketKind.PingResp)) {
+        failures = failures + 1;
+        print("FAIL: keep-alive round trip");
+    } else {
+        print("ok: PINGREQ then PINGRESP");
+    }
+
+    // 4. DISCONNECT.
+    byte[] goodbye = mqtt.disconnect();
+    send(client, goodbye, 2, 0);
+    long goodbyeSize = recv(broker, fromClient, 1024, 0) as long;
+    if (goodbyeSize != 2 || fromClient[0] != (0xE0 as byte)) {
+        failures = failures + 1;
+        print("FAIL: DISCONNECT");
+    } else {
+        print("ok: DISCONNECT");
+    }
+
+    closesocket(client);
+    closesocket(broker);
+    closesocket(listener);
+    WSACleanup();
+    print("mqtt loopback self-test: {failures} failure(s)");
+    return failures;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -218,6 +338,7 @@ main() -> int {
         "sock" -> probeSocket(),
         "open" -> probeOpenOut(),
         "sysex" -> probeSysex(),
+        "mqtt-selftest" -> mqttSelfTest(),
         default -> {
             showConfigPath();
             probeMidi();

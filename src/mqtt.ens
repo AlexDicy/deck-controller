@@ -1,0 +1,226 @@
+// MQTT 3.1.1 control packets: what the client sends, and the little it has to read back. Nothing
+// here touches a socket, so the protocol is testable on its own.
+import List from @std.collections.list;
+
+// The control packet types (MQTT 3.1.1, section 2.2.1).
+export enum PacketKind {
+    Connect = 1,
+    ConnAck = 2,
+    Publish = 3,
+    Subscribe = 8,
+    SubAck = 9,
+    PingReq = 12,
+    PingResp = 13,
+    Disconnect = 14,
+}
+
+// What a CONNACK reports back.
+export enum ConnectResult {
+    Accepted = 0,
+    RefusedProtocol = 1,
+    RefusedIdentifier = 2,
+    RefusedServer = 3,
+    RefusedCredentials = 4,
+    RefusedNotAuthorized = 5,
+}
+
+// MQTT's variable-length integer: seven bits per byte, least significant group first, the top bit
+// set while more groups follow. The shortest form is the one written.
+export encodeLength(long length) -> byte[] {
+    let out = new List<byte>();
+    long value = length;
+    while (true) {
+        long digit = value % 128;
+        value = value / 128;
+        if (value > 0) {
+            digit = digit + 128;
+        }
+        out.push(digit as byte);
+        if (value == 0) {
+            return out.toArray();
+        }
+    }
+}
+
+// One decoded variable-length integer, and how many bytes it occupied.
+export struct VariableInteger {
+    export const long value;
+    export const long size;
+}
+
+// Reads the variable-length integer that starts at `offset`. At most four bytes are read, since
+// nothing longer is a valid encoding.
+export decodeLength(byte[] data, long offset) -> VariableInteger {
+    long value = 0;
+    long multiplier = 1;
+    long at = offset;
+    long read = 0;
+    while (at < data.length && read < 4) {
+        byte digit = data[at];
+        value = value + ((digit & 0x7F) as long) * multiplier;
+        at = at + 1;
+        read = read + 1;
+        if ((digit & 0x80) == 0) {
+            break;
+        }
+        multiplier = multiplier * 128;
+    }
+    return {value: value, size: read};
+}
+
+// A UTF-8 string preceded by its two-byte length, the form MQTT uses for every string.
+appendString(List<byte> out, string text) {
+    byte[] raw = text.toBytes().toArray();
+    out.push(((raw.length >> 8) & 0xFF) as byte);
+    out.push((raw.length & 0xFF) as byte);
+    for (byte value in raw) {
+        out.push(value);
+    }
+}
+
+// The fixed header of one packet, then its body.
+header(PacketKind kind, int flags, byte[] body) -> byte[] {
+    let out = new List<byte>();
+    out.push((((kind as int) << 4) | (flags & 0x0F)) as byte);
+    for (byte value in encodeLength(body.length)) {
+        out.push(value);
+    }
+    for (byte value in body) {
+        out.push(value);
+    }
+    return out.toArray();
+}
+
+// CONNECT: a clean session, no will, the given keep-alive, and a username and password when the
+// caller names them. A password without a username is not a valid combination and the flag is left
+// clear for it.
+export connect(string clientId, string username, string password, long keepAliveSeconds) -> byte[] {
+    let body = new List<byte>();
+    appendString(body, "MQTT");
+    body.push(4 as byte);
+    int flags = 0x02;
+    if (!username.isEmpty()) {
+        flags = flags | 0x80;
+    }
+    if (!username.isEmpty() && !password.isEmpty()) {
+        flags = flags | 0x40;
+    }
+    body.push(flags as byte);
+    body.push(((keepAliveSeconds >> 8) & 0xFF) as byte);
+    body.push((keepAliveSeconds & 0xFF) as byte);
+    appendString(body, clientId);
+    if (!username.isEmpty()) {
+        appendString(body, username);
+    }
+    if (!username.isEmpty() && !password.isEmpty()) {
+        appendString(body, password);
+    }
+    return header(PacketKind.Connect, 0, body.toArray());
+}
+
+// PUBLISH at QoS 0: the topic, then the payload as it stands.
+export publish(string topic, byte[] payload) -> byte[] {
+    let body = new List<byte>();
+    appendString(body, topic);
+    for (byte value in payload) {
+        body.push(value);
+    }
+    return header(PacketKind.Publish, 0, body.toArray());
+}
+
+// PUBLISH at QoS 0 carrying text. `retained` asks the broker to keep it for later subscribers,
+// which is what Home Assistant discovery payloads need.
+export publishText(string topic, string text, bool retained) -> byte[] {
+    int flags = retained ? 0x01 : 0;
+    let body = new List<byte>();
+    appendString(body, topic);
+    for (byte value in text.toBytes()) {
+        body.push(value);
+    }
+    return header(PacketKind.Publish, flags, body.toArray());
+}
+
+// SUBSCRIBE for one topic at QoS 0.
+export subscribe(long packetId, string topic) -> byte[] {
+    let body = new List<byte>();
+    body.push(((packetId >> 8) & 0xFF) as byte);
+    body.push((packetId & 0xFF) as byte);
+    appendString(body, topic);
+    body.push(0 as byte);
+    return header(PacketKind.Subscribe, 0x02, body.toArray());
+}
+
+// PINGREQ: an empty keep-alive.
+export pingRequest() -> byte[] {
+    return header(PacketKind.PingReq, 0, new byte[0]);
+}
+
+// DISCONNECT: an empty goodbye.
+export disconnect() -> byte[] {
+    return header(PacketKind.Disconnect, 0, new byte[0]);
+}
+
+// One packet as it arrived: which kind, its flags, its body, and how many bytes it takes up.
+export struct Frame {
+    export const PacketKind? kind;
+    export const int flags;
+    export const byte[] body;
+    export const long size;
+}
+
+// Reads the packet held in the first `length` bytes of `data`, or null when they are still short of
+// a whole packet. A kind byte outside the protocol's set gives a null `kind` and is not an error
+// here; the caller decides.
+export readFrame(byte[] data, long length) -> Frame? {
+    if (length < 2) {
+        return null;
+    }
+    VariableInteger remaining = decodeLength(data, 1);
+    long headerBytes = 1 + remaining.size;
+    long total = headerBytes + remaining.value;
+    if (total > length) {
+        return null;
+    }
+    byte[] body = new byte[remaining.value];
+    for (long i = 0; i < remaining.value; i++) {
+        body[i] = data[headerBytes + i];
+    }
+    byte first = data[0];
+    return {
+        kind: (((first >> 4) & 0x0F) as int) as? PacketKind,
+        flags: (first & 0x0F) as int,
+        body: body,
+        size: total,
+    };
+}
+
+// The result a CONNACK reports.
+export connectResult(Frame frame) -> ConnectResult {
+    if (frame.body.length < 2) {
+        return ConnectResult.RefusedServer;
+    }
+    ConnectResult? reported = (frame.body[1] as int) as? ConnectResult;
+    return reported ?? ConnectResult.RefusedServer;
+}
+
+// Whether the packet is the kind asked for.
+export isKind(Frame frame, PacketKind expected) -> bool {
+    return frame.kind == expected;
+}
+
+// The two-byte-length string at `offset` inside `body`, or null when it does not fit. Text that is
+// not valid UTF-8 comes back with the offending bytes replaced rather than failing the read.
+export readString(byte[] body, long offset) -> string? {
+    if (offset + 2 > body.length) {
+        return null;
+    }
+    long size = (((body[offset] as long) << 8) | (body[offset + 1] as long));
+    if (offset + 2 + size > body.length) {
+        return null;
+    }
+    byte[] raw = new byte[size];
+    for (long i = 0; i < size; i++) {
+        raw[i] = body[offset + 2 + i];
+    }
+    return string.fromBytesLossy(raw);
+}
