@@ -24,10 +24,23 @@ export controlMessage(int channel, int controller, int percent) -> uint {
 export rgbMessages(int channel, int element, int red, int green, int blue) -> uint[] {
     let messages = new List<uint>();
     int first = 60 + element * 3;
-    messages.push(midi.controlChange(channel, first, ((red * 127) / 255) as int));
-    messages.push(midi.controlChange(channel, first + 1, ((green * 127) / 255) as int));
-    messages.push(midi.controlChange(channel, first + 2, ((blue * 127) / 255) as int));
+    messages.push(midi.controlChange(channel, first, nearestSevenBit(red)));
+    messages.push(midi.controlChange(channel, first + 1, nearestSevenBit(green)));
+    messages.push(midi.controlChange(channel, first + 2, nearestSevenBit(blue)));
     return messages.toArray();
+}
+
+// 0..255 to 0..127, rounded to the nearest step rather than truncated. Rounding keeps the worst error
+// at one unit out of 255, which is below anything an eye can see; truncating could be off by two.
+nearestSevenBit(int value) -> int {
+    long wide = value as long;
+    if (wide < 0) {
+        wide = 0;
+    }
+    if (wide > 255) {
+        wide = 255;
+    }
+    return (((wide * 127) + 127) / 255) as int;
 }
 
 // An RGB colour, 0..255 per channel.
