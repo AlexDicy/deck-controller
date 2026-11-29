@@ -5,6 +5,8 @@ import Atomic from @std.tasks;
 import List from @std.collections.list;
 import config;
 import midi;
+import led;
+import LedDeck from led;
 import mqtt;
 import ha;
 import @std.text.parse;
@@ -1417,6 +1419,67 @@ ledSweep() -> int {
     return 0;
 }
 
+// Sends a list of messages through the EF44's output port.
+sendAll(HMIDIOUT handle, uint[] messages) {
+    for (uint message in messages) {
+        midiOutShortMsg(handle, message);
+    }
+}
+
+// Lays out the deck's LEDs. The controllers come from the profile's auto numbering, which is why the
+// scan below exists to confirm them rather than trust them.
+deck() -> LedDeck {
+    let settings = config.loadOrCreate();
+    int[] controllers = [32, 33, 34, 35, 36, 37, 38, 39];
+    return new LedDeck(settings.deviceChannel(), controllers);
+}
+
+// Demonstrates what the panel needed: set every LED, blank them all, then put them all back without
+// touching a control.
+ledDemo() -> int {
+    let leds = deck();
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    print("setting every LED to 100%");
+    sendAll(handle, leds.setAll(100));
+    Sleep(3000);
+    print("blanking every LED");
+    sendAll(handle, leds.blank());
+    Sleep(3000);
+    print("restoring every LED to what it held");
+    sendAll(handle, leds.restore());
+    Sleep(3000);
+    print("done");
+    midiOutClose(handle);
+    return 0;
+}
+
+// Lights one controller at a time, so the real element-to-controller mapping can be read off the
+// panel instead of assumed.
+ledScan() -> int {
+    let settings = config.loadOrCreate();
+    int channel = settings.deviceChannel();
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    for (int controller = 28; controller <= 44; controller++) {
+        print("controller {controller} at full");
+        midiOutShortMsg(handle, led.controlMessage(channel, controller, 100));
+        Sleep(1200);
+        midiOutShortMsg(handle, led.controlMessage(channel, controller, 0));
+        Sleep(200);
+    }
+    midiOutClose(handle);
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -1443,6 +1506,8 @@ main() -> int {
         "discord-ha" -> discordHa(),
         "run" -> runDaemon(),
         "led-sweep" -> ledSweep(),
+        "led-demo" -> ledDemo(),
+        "led-scan" -> ledScan(),
         default -> {
             showConfigPath();
             probeMidi();

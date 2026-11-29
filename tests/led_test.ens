@@ -1,0 +1,51 @@
+import @std.testing;
+import led;
+import LedDeck from led;
+
+test "a percentage becomes a control change value" {
+    // 0xB0 is a control change, 32 is the controller, and the value is the top byte.
+    try testing.assertEqual(led.controlMessage(0, 32, 100), 0x7F20B0 as uint);
+    try testing.assertEqual(led.controlMessage(0, 32, 0), 0x0020B0 as uint);
+    try testing.assertEqual(led.controlMessage(0, 32, 50), 0x3F20B0 as uint);
+    try testing.assertEqual(led.controlMessage(15, 32, 100), 0x7F20BF as uint);
+}
+
+test "a percentage outside the range is clamped" {
+    try testing.assertEqual(led.controlMessage(0, 32, -20), 0x0020B0 as uint);
+    try testing.assertEqual(led.controlMessage(0, 32, 250), 0x7F20B0 as uint);
+}
+
+test "a blank is undone by a restore" {
+    let deck = new LedDeck(0, [32, 33, 34]);
+    uint[] first = deck.setAll(80);
+    try testing.assertEqual(first.length, 3);
+    uint[] before = deck.restore();
+    uint[] blanked = deck.blank();
+    try testing.assertEqual(blanked.length, 3);
+    try testing.assertEqual(blanked[0], led.controlMessage(0, 32, 0));
+    uint[] after = deck.restore();
+    try testing.assertEqual(after.length, 3);
+    for (long i = 0; i < before.length; i++) {
+        try testing.assertEqual(after[i], before[i]);
+    }
+    try testing.assertEqual(deck.currentLevels()[0], 80);
+}
+
+test "a blank keeps the levels it will restore" {
+    let deck = new LedDeck(0, [32, 33]);
+    uint[] ignored = deck.setOne(0, 25);
+    uint[] ignored2 = deck.setOne(1, 75);
+    uint[] off = deck.blank();
+    try testing.assertEqual(off.length, 2);
+    try testing.assertEqual(deck.currentLevels()[0], 25);
+    try testing.assertEqual(deck.currentLevels()[1], 75);
+    uint[] back = deck.restore();
+    try testing.assertEqual(back[0], led.controlMessage(0, 32, 25));
+    try testing.assertEqual(back[1], led.controlMessage(0, 33, 75));
+}
+
+test "an index outside the deck produces nothing" {
+    let deck = new LedDeck(0, [32]);
+    try testing.assertEqual(deck.setOne(5, 50).length, 0);
+    try testing.assertEqual(deck.setOne(-1, 50).length, 0);
+}

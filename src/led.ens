@@ -1,0 +1,79 @@
+// The EF44's LEDs, driven by control change messages that the profile's receive side listens for.
+// Each element answers on its own controller number, which is why the layout is passed in rather
+// than assumed.
+//
+// Everything here is pure: the methods return the messages, and the caller sends them. That keeps
+// the blank-and-restore behaviour testable without a MIDI port.
+import List from @std.collections.list;
+import midi;
+
+// The message that sets one element's LED to `percent` of full brightness.
+export controlMessage(int channel, int controller, int percent) -> uint {
+    long scaled = ((percent as long) * 127) / 100;
+    if (scaled < 0) {
+        scaled = 0;
+    }
+    if (scaled > 127) {
+        scaled = 127;
+    }
+    return midi.controlChange(channel, controller, scaled as int);
+}
+
+// The LEDs of one deck: which controller each element's LED answers on, and the level each was last
+// set to, so that turning everything off can be undone. This is the "blank it now, put it back
+// later" behaviour, without having to move a control to make an LED light again.
+export final class LedDeck {
+    int channel;
+    int[] controllers;
+    int[] levels;
+
+    public constructor(this.channel, this.controllers) {
+        this.levels = new int[this.controllers.length];
+        for (long i = 0; i < this.levels.length; i++) {
+            this.levels[i] = 100;
+        }
+    }
+
+    // What each element was last set to.
+    public currentLevels() -> int[] {
+        return this.levels;
+    }
+
+    // The messages that set every LED to `percent`, remembering it as the level to restore.
+    public setAll(int percent) -> uint[] {
+        let messages = new List<uint>();
+        for (long i = 0; i < this.controllers.length; i++) {
+            this.levels[i] = percent;
+            messages.push(controlMessage(this.channel, this.controllers[i], percent));
+        }
+        return messages.toArray();
+    }
+
+    // The messages that set one element, remembering it.
+    public setOne(long index, int percent) -> uint[] {
+        let messages = new List<uint>();
+        if (index >= 0 && index < this.controllers.length) {
+            this.levels[index] = percent;
+            messages.push(controlMessage(this.channel, this.controllers[index], percent));
+        }
+        return messages.toArray();
+    }
+
+    // The messages that turn every LED off, leaving the remembered levels alone.
+    public blank() -> uint[] {
+        let messages = new List<uint>();
+        for (long i = 0; i < this.controllers.length; i++) {
+            messages.push(controlMessage(this.channel, this.controllers[i], 0));
+        }
+        return messages.toArray();
+    }
+
+    // The messages that put every LED back to the level it held, undoing a blank.
+    public restore() -> uint[] {
+        let messages = new List<uint>();
+        for (long i = 0; i < this.controllers.length; i++) {
+            messages.push(controlMessage(this.channel, this.controllers[i], this.levels[i]));
+        }
+        return messages.toArray();
+    }
+}
