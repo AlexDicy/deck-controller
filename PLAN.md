@@ -29,10 +29,10 @@ Toolchain: `ens 0.18.0-beta windows/x64` in PATH; a hand-written package builds 
 | SysEx out: `midiOutPrepareHeader` + `midiOutLongMsg` + `midiOutUnprepareHeader` | all return 0 → **SysEx LED messages are possible** |
 | Config file location | `C:\Users\Alex\AppData\Roaming\deck-controller\config.json`, written and read back |
 | Discord IPC handshake against the live client | opcode 1, `DISPATCH` / `READY` — the app id in the config is accepted |
-| Discord `GET`/`SET_VOICE_SETTINGS` and `SUBSCRIBE` | refused: `code 4006`, until `AUTHENTICATE` — see the section below |
-| Discord `AUTHORIZE` | returns a short code; `AUTHENTICATE` rejects that code itself (`4009`) |
-| HTTPS from Ens (WinINet, `src/http.ens`) | POST to `discord.com/api/oauth2/token` returns Discord's own `{"error": "invalid_client"}` |
-| Home Assistant publish to the real broker | 13 retained discovery payloads + availability, read back — 0 failures |
+| Discord `GET`/`SET_VOICE_SETTINGS` and `SUBSCRIBE` | **all accepted**, once authenticated |
+| Discord `AUTHORIZE` | returns a code; `AUTHENTICATE` rejects that code itself (`4009`), so the HTTPS exchange is required |
+| HTTPS from Ens (WinINet, `src/http.ens`) | POST to `discord.com/api/oauth2/token` returns a real access token and Discord's own error JSON for a bad secret |
+| Home Assistant publish to the real broker | 13 retained discovery payloads + availability, read back — 0 failures; **confirmed visible in Home Assistant** |
 | MQTT against `test.mosquitto.org:1883` | connect, subscribe, publish and read back, ping — 0 failures |
 | Per-user logon task | registered, inspected and removed; `MSFT_TaskLogonTrigger`, Limited, hidden |
 | `ens test` | 37/37 pass |
@@ -148,35 +148,32 @@ No service — Discord IPC lives in the user's session, so **start at logon** is
 - **Discord IPC** runs under a supervisor that re-opens the pipe with backoff and re-subscribes, so
   a Discord restart or update recovers on its own.
 
-## Discord: the AUTHORIZE step, and exactly where it stands
+## Discord: working
 
-The pipe, the framing, the handshake and now the HTTPS client all work. What the commands need is one
-input only you can supply.
+The whole path is proved against the live client:
 
-Measured, in this order:
+```
+handshake -> READY
+AUTHORIZE -> a code
+the HTTPS exchange returned an access token of 57 characters
+cached it in discord.accessToken, so this happens only once
+AUTHENTICATE -> accepted
+GET_VOICE_SETTINGS -> the full settings, including "deaf": false, "mute": false
+SET_VOICE_SETTINGS -> accepted
+SUBSCRIBE VOICE_SETTINGS_UPDATE -> accepted
+```
 
-- `AUTHORIZE` returns a short code: `{"data":{"code":"3XA342SaAUuagR8FZizlyWJFbEwcKp"}}`.
-- `AUTHENTICATE` with that code is refused: `4009 Invalid access token`.
-- Every command before authenticating is refused: `4006 Not authenticated or invalid scope`.
+The exchange is genuinely required: the `AUTHORIZE` code is not a token (`AUTHENTICATE` refuses it
+with `4009`), so it is traded at `https://discord.com/api/oauth2/token` with the application's client
+secret. `src/http.ens` does that over WinINet, and the token is cached in `discord.accessToken` so
+consent and the exchange happen once rather than at every start.
 
-So the documented exchange really is required: the code is traded for an access token at
-`https://discord.com/api/oauth2/token` together with the application's client secret. That needs
-HTTPS, and HTTPS now works — `src/http.ens` drives WinINet's ANSI entry points, and a POST to the
-real endpoint returns Discord's own `{"error": "invalid_client"}`, which proves TLS, the request
-shape and the response read.
-
-**What is needed:** `discord.clientSecret` in the configuration, from the Discord Developer Portal
-(Application → OAuth2 → Client Secret). The flow is then `AUTHORIZE` → `exchangeCode` →
-`AUTHENTICATE` → commands work, with the token cached in `discord.accessToken` so consent and the
-exchange happen once rather than at every start.
-
-Falling back to `SendInput` hotkeys stays possible and needs no authentication at all, but there
-would be no state to read back, so the LEDs could not follow Discord.
+What is left for Discord is application code, not protocol. A toggle that is *not* idempotent has
+deliberately not been exercised: flipping the live client's mute was not something to do unannounced.
 
 ## Open questions
 
 - The callback blocker (#327): fix in Ens (then MIDI input and the native window are plain Ens), or
   route around it. Alex is working on the Ens side.
 - The native settings window is confirmed as the UI; it waits on the callback fix.
-- The Discord client secret, above.
 

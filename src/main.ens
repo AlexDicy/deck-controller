@@ -11,6 +11,7 @@ import Opcode from discord;
 import Message from discord;
 import http;
 import HttpError from http;
+import FileSystemError from @std.fs.error;
 import JsonObject from @std.json;
 import JsonBool from @std.json;
 import Frame from mqtt;
@@ -765,6 +766,95 @@ discordToken() -> int {
     return 1;
 }
 
+// The whole Discord path: handshake, AUTHORIZE, the HTTPS token exchange, AUTHENTICATE, and then the
+// commands that were refused before. The token is cached in the configuration, so the consent and
+// the exchange happen once rather than at every start.
+discordConnect() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    if (clientId.isEmpty()) {
+        print("no discord.clientId in the configuration");
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+
+    string token = settings.discordAccessToken();
+    if (!token.isEmpty()) {
+        print("using the access token already in the configuration");
+    } else {
+        if (secret.isEmpty()) {
+            print("no discord.clientSecret in the configuration, so the exchange cannot run");
+            CloseHandle(pipe);
+            return 1;
+        }
+        print("asking Discord to authorise the application");
+        string? granted = discordRoundTrip(pipe, discord.authorize(clientId, "auth-1"), 600);
+        string code = discord.dataText(granted ?? "", "code") ?? "";
+        if (code.isEmpty()) {
+            print("AUTHORIZE returned no code: {granted ?? "(no reply)"}");
+            CloseHandle(pipe);
+            return 1;
+        }
+        print("AUTHORIZE returned a code; trading it for a token over HTTPS");
+        string response = try discord.exchangeCode(clientId, secret, code);
+        token = discord.accessTokenOf(response) ?? "";
+        if (token.isEmpty()) {
+            print("the exchange returned no access token: {response}");
+            CloseHandle(pipe);
+            return 1;
+        }
+        string tokenLength = (token.length as long).toString();
+        print("the exchange returned an access token of {tokenLength} characters");
+        settings.setString("discord", "accessToken", token);
+        try settings.save(config.configFile());
+        print("cached it in discord.accessToken, so this happens only once");
+    }
+
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "auth-2"), 100);
+    print("AUTHENTICATE -> command '{discord.commandOf(authenticated ?? "")}', "
+        + "event '{discord.eventOf(authenticated ?? "")}'");
+
+    // The commands that were refused with 4006 before authenticating.
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("get-1"), 100);
+    string shownCurrent = current ?? "(no reply)";
+    print("GET_VOICE_SETTINGS -> {shownCurrent}");
+
+    bool muted = discord.dataFlag(current ?? "", "mute", false);
+    bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+    print("current state: mute={muted} deaf={deafened}");
+
+    // Set them back to what they already are, so the write path is proved without changing anything
+    // audibly on a live client.
+    JsonObject same = new JsonObject();
+    same.set("mute", new JsonBool(muted));
+    same.set("deaf", new JsonBool(deafened));
+    string? echo = discordRoundTrip(pipe, discord.setVoiceSettings(same, "set-1"), 100);
+    print("SET_VOICE_SETTINGS -> command '{discord.commandOf(echo ?? "")}', "
+        + "event '{discord.eventOf(echo ?? "")}'");
+
+    string? subscribed = discordRoundTrip(pipe,
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "sub-1"), 100);
+    print("SUBSCRIBE -> command '{discord.commandOf(subscribed ?? "")}', "
+        + "event '{discord.eventOf(subscribed ?? "")}'");
+
+    CloseHandle(pipe);
+    return 0;
+} catch (HttpError problem) {
+    print("the HTTPS exchange failed: {problem.message}");
+    return 1;
+} catch (FileSystemError problem) {
+    print("could not write the configuration: {problem.message}");
+    return 1;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -785,6 +875,7 @@ main() -> int {
         "discord-authorize" -> discordAuthorize(),
         "ha-publish" -> haPublish(),
         "discord-token" -> discordToken(),
+        "discord-connect" -> discordConnect(),
         default -> {
             showConfigPath();
             probeMidi();

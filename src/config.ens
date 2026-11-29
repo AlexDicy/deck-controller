@@ -53,6 +53,22 @@ public final class Config {
         return this.document.get(name)?.asObject();
     }
 
+    ensureSection(string name) -> JsonObject {
+        JsonObject? existing = this.section(name);
+        if (existing != null) {
+            return existing;
+        }
+        JsonObject made = new JsonObject();
+        this.document.set(name, made);
+        return made;
+    }
+
+    // Writes a string into a section, creating the section when it is absent. This is for values the
+    // program keeps itself, such as a cached access token.
+    public setString(string where, string key, string value) {
+        this.ensureSection(where).set(key, new JsonString(value));
+    }
+
     stringAt(string where, string key, string fallback) -> string {
         return this.section(where)?.get(key)?.asString() ?? fallback;
     }
