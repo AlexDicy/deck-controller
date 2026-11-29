@@ -1,0 +1,278 @@
+// Configuration: where the file lives, how it is read and written, and every setting with its
+// default. The file is JSON so the settings window and a person can both edit it.
+import Environment from @std.environment;
+import Path from @std.fs;
+import FileSystemError from @std.fs.error;
+import Platform from @std.platform;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonBool from @std.json;
+import JsonError from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+
+// The directory the configuration lives in: the roaming application-data folder on Windows
+// (`%APPDATA%\deck-controller`), and the XDG configuration folder elsewhere.
+public configDirectory() -> Path {
+    let variables = Environment.current();
+    Platform system = variables.platform();
+    if (system == Platform.Windows) {
+        string? roaming = variables.get("APPDATA");
+        if (roaming != null && !roaming.isEmpty()) {
+            return Path.fromNative(roaming, system).join("deck-controller");
+        }
+    }
+    string? xdg = variables.get("XDG_CONFIG_HOME");
+    if (xdg != null && !xdg.isEmpty()) {
+        return Path.fromNative(xdg, system).join("deck-controller");
+    }
+    Path home = variables.homeDirectory() ?? Path(".");
+    return home.join(".config").join("deck-controller");
+}
+
+// The configuration file itself.
+public configFile() -> Path {
+    return configDirectory().join("config.json");
+}
+
+// The settings, read from one JSON object and written back to it. A key that is missing or has the
+// wrong kind falls back to its default, so a hand-edited file never stops the program, and a key
+// this class does not name stays in the document for a later version to read.
+public final class Config {
+    JsonObject document;
+
+    public constructor(this.document);
+
+    // The whole document, for a caller that wants a key this class does not name.
+    public documentObject() -> JsonObject {
+        return this.document;
+    }
+
+    section(string name) -> JsonObject? {
+        return this.document.get(name)?.asObject();
+    }
+
+    stringAt(string where, string key, string fallback) -> string {
+        return this.section(where)?.get(key)?.asString() ?? fallback;
+    }
+
+    intAt(string where, string key, int fallback) -> int {
+        long? found = this.section(where)?.get(key)?.asLong();
+        if (found == null) {
+            return fallback;
+        }
+        return found as int;
+    }
+
+    boolAt(string where, string key, bool fallback) -> bool {
+        return this.section(where)?.get(key)?.asBool() ?? fallback;
+    }
+
+    // MIDI
+
+    // The device the MIDI input is read from, matched against the port names the system reports.
+    // An empty name picks the first port whose name contains "Intech".
+    public midiInPort() -> string {
+        return this.stringAt("midi", "inPort", "Intech Grid MIDI");
+    }
+
+    public midiOutPort() -> string {
+        return this.stringAt("midi", "outPort", "Intech Grid MIDI");
+    }
+
+    // The channel the device sends its controls on.
+    public deviceChannel() -> int {
+        return this.intAt("midi", "deviceChannel", 0);
+    }
+
+    // The channel the host sends LED commands and feedback on.
+    public hostChannel() -> int {
+        return this.intAt("midi", "hostChannel", 15);
+    }
+
+    // LEDs
+
+    // "sysex" for the custom LED message, "cc" for the three-byte control-change fallback.
+    public ledProtocol() -> string {
+        return this.stringAt("led", "protocol", "sysex");
+    }
+
+    // The SysEx manufacturer id the LED message is addressed to (125 is the non-commercial id).
+    public manufacturerId() -> int {
+        return this.intAt("led", "manufacturerId", 125);
+    }
+
+    // The intensity a fully lit LED is given, 0 to 127.
+    public maxBrightness() -> int {
+        return this.intAt("led", "maxBrightness", 127);
+    }
+
+    // Discord
+
+    public discordEnabled() -> bool {
+        return this.boolAt("discord", "enabled", true);
+    }
+
+    // The application id sent in the IPC handshake. Required for the pipe to accept the connection.
+    public discordClientId() -> string {
+        return this.stringAt("discord", "clientId", "");
+    }
+
+    // How long to wait before re-opening the pipe after it drops.
+    public discordReconnectMillis() -> int {
+        return this.intAt("discord", "reconnectMillis", 2000);
+    }
+
+    // MQTT
+
+    public mqttEnabled() -> bool {
+        return this.boolAt("mqtt", "enabled", true);
+    }
+
+    public mqttHost() -> string {
+        return this.stringAt("mqtt", "host", "");
+    }
+
+    public mqttPort() -> int {
+        return this.intAt("mqtt", "port", 1883);
+    }
+
+    public mqttUsername() -> string {
+        return this.stringAt("mqtt", "username", "");
+    }
+
+    public mqttPassword() -> string {
+        return this.stringAt("mqtt", "password", "");
+    }
+
+    public mqttTls() -> bool {
+        return this.boolAt("mqtt", "tls", false);
+    }
+
+    public mqttClientId() -> string {
+        return this.stringAt("mqtt", "clientId", "ef44-deck");
+    }
+
+    // The topic root Home Assistant watches for discovery payloads; "homeassistant" is its default.
+    public mqttDiscoveryPrefix() -> string {
+        return this.stringAt("mqtt", "discoveryPrefix", "homeassistant");
+    }
+
+    // The topic root the entities' states are published under.
+    public mqttBaseTopic() -> string {
+        return this.stringAt("mqtt", "baseTopic", "ef44");
+    }
+
+    public mqttKeepAliveSeconds() -> int {
+        return this.intAt("mqtt", "keepAliveSeconds", 30);
+    }
+
+    // The device
+
+    public deviceName() -> string {
+        return this.stringAt("device", "name", "EF44");
+    }
+
+    // The window
+
+    public startMinimized() -> bool {
+        return this.boolAt("ui", "startMinimized", true);
+    }
+
+    // The control-to-action list, as written. The settings window edits this in place.
+    public mappings() -> JsonArray {
+        return this.document.get("mappings")?.asArray() ?? new JsonArray();
+    }
+
+    // The document a fresh configuration holds: every key is present, with the secrets left empty
+    // so they can be filled in by hand or by the settings window.
+    public static defaultDocument() -> JsonObject {
+        JsonObject document = new JsonObject();
+        document.set("version", JsonNumber.of(1));
+
+        JsonObject midi = new JsonObject();
+        midi.set("inPort", new JsonString("Intech Grid MIDI"));
+        midi.set("outPort", new JsonString("Intech Grid MIDI"));
+        midi.set("deviceChannel", JsonNumber.of(0));
+        midi.set("hostChannel", JsonNumber.of(15));
+        document.set("midi", midi);
+
+        JsonObject led = new JsonObject();
+        led.set("protocol", new JsonString("sysex"));
+        led.set("manufacturerId", JsonNumber.of(125));
+        led.set("maxBrightness", JsonNumber.of(127));
+        document.set("led", led);
+
+        JsonObject discord = new JsonObject();
+        discord.set("enabled", new JsonBool(true));
+        discord.set("clientId", new JsonString(""));
+        discord.set("reconnectMillis", JsonNumber.of(2000));
+        document.set("discord", discord);
+
+        JsonObject mqtt = new JsonObject();
+        mqtt.set("enabled", new JsonBool(true));
+        mqtt.set("host", new JsonString(""));
+        mqtt.set("port", JsonNumber.of(1883));
+        mqtt.set("username", new JsonString(""));
+        mqtt.set("password", new JsonString(""));
+        mqtt.set("tls", new JsonBool(false));
+        mqtt.set("clientId", new JsonString("ef44-deck"));
+        mqtt.set("discoveryPrefix", new JsonString("homeassistant"));
+        mqtt.set("baseTopic", new JsonString("ef44"));
+        mqtt.set("keepAliveSeconds", JsonNumber.of(30));
+        document.set("mqtt", mqtt);
+
+        JsonObject device = new JsonObject();
+        device.set("name", new JsonString("EF44"));
+        document.set("device", device);
+
+        JsonObject window = new JsonObject();
+        window.set("startMinimized", new JsonBool(true));
+        document.set("ui", window);
+
+        document.set("mappings", new JsonArray());
+        return document;
+    }
+
+    // Reads `file`. A missing file, an unreadable one and text that is not JSON are each the
+    // caller's to report.
+    public static load(Path file) -> Config throws FileSystemError, JsonError {
+        let parsed = try Json.parse(try file.readText());
+        JsonObject? object = parsed.asObject();
+        if (object == null) {
+            throw new JsonError("the configuration must be a JSON object", 0, 1, 1);
+        }
+        return new Config(object);
+    }
+
+    // Writes this document to `file`, creating the directory above it, in one atomic step so a
+    // reader sees the old file or the new one and never a half-written one.
+    public save(Path file) throws FileSystemError {
+        Path? directory = file.parent();
+        if (directory != null) {
+            try directory.createDirectories();
+        }
+        try file.writeTextAtomic(this.document.toString("  ") + "\n");
+    }
+}
+
+// The configuration, read from disk. A missing file is written from the defaults first, so the
+// program always starts with every key present; a file that cannot be read or parsed is reported
+// and the defaults are used for this run only.
+public loadOrCreate() -> Config {
+    Path file = configFile();
+    if (!file.exists()) {
+        let fresh = new Config(Config.defaultDocument());
+        try fresh.save(file);
+        print("wrote a new configuration to {file}");
+        return fresh;
+    }
+    return try Config.load(file);
+} catch (FileSystemError problem) {
+    eprint("could not use '{configFile()}': {problem.message}");
+    return new Config(Config.defaultDocument());
+} catch (JsonError problem) {
+    eprint("could not read '{configFile()}': {problem.message}");
+    return new Config(Config.defaultDocument());
+}

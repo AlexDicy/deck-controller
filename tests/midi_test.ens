@@ -1,0 +1,30 @@
+import @std.testing;
+import midi;
+import Decoded from midi;
+
+test "a note on packs status, channel, note and velocity" {
+    let parts = midi.decode(midi.noteOn(3, 60, 100));
+    try testing.assertEqual(parts.status, 0x93 as byte);
+    try testing.assertEqual(parts.data1, 60 as byte);
+    try testing.assertEqual(parts.data2, 100 as byte);
+}
+
+test "a note off keeps its own status nibble" {
+    let parts = midi.decode(midi.noteOff(15, 127, 0));
+    try testing.assertEqual(parts.status, 0x8F as byte);
+    try testing.assertEqual(parts.data1, 127 as byte);
+    try testing.assertEqual(parts.data2, 0 as byte);
+}
+
+test "a control change reaches the controller and value bytes" {
+    let parts = midi.decode(midi.controlChange(0, 1, 64));
+    try testing.assertEqual(parts.status, 0xB0 as byte);
+    try testing.assertEqual(parts.data1, 1 as byte);
+    try testing.assertEqual(parts.data2, 64 as byte);
+}
+
+test "decode splits the channel and the kind" {
+    let parts = midi.decode(midi.noteOn(9, 36, 64));
+    try testing.assertEqual(midi.channelOf(parts.status), 9);
+    try testing.assertEqual(midi.kindOf(parts.status), 9);
+}

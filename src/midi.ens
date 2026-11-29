@@ -1,0 +1,44 @@
+// Pure MIDI helpers: no native calls, so they are testable on their own.
+
+// A note-on on `channel` (0-15) for `note` (0-127) at `velocity` (0-127), packed the way
+// midiOutShortMsg takes it in its low three bytes.
+export noteOn(int channel, int note, int velocity) -> uint {
+    return (0x90 | ((channel & 15) << 0) | ((note & 127) << 8) | ((velocity & 127) << 16)) as uint;
+}
+
+// A note-off on `channel` for `note`.
+export noteOff(int channel, int note, int velocity) -> uint {
+    return (0x80 | ((channel & 15) << 0) | ((note & 127) << 8) | ((velocity & 127) << 16)) as uint;
+}
+
+// A control change on `channel` for controller `controller` at `value`.
+export controlChange(int channel, int controller, int value) -> uint {
+    return (0xB0 | ((channel & 15) << 0) | ((controller & 127) << 8) | ((value & 127) << 16)) as uint;
+}
+
+// One raw three-byte MIDI message, split into its parts.
+export struct Decoded {
+    export const byte status;
+    export const byte data1;
+    export const byte data2;
+}
+
+// The three bytes `message` holds, low byte first.
+export decode(uint message) -> Decoded {
+    Decoded parts = {
+        status: (message & 0xFF) as byte,
+        data1: ((message >> 8) & 0xFF) as byte,
+        data2: ((message >> 16) & 0xFF) as byte,
+    };
+    return parts;
+}
+
+// The channel a status byte names, from its low nibble.
+export channelOf(byte status) -> int {
+    return (status & 0x0F) as int;
+}
+
+// The message kind a status byte names, from its high nibble.
+export kindOf(byte status) -> int {
+    return ((status >> 4) & 0x0F) as int;
+}

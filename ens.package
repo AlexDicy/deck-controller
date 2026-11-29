@@ -1,0 +1,9 @@
+package deck.controller {
+    ens "0.18";
+    version "0.1.0";
+
+    native libc system;
+    native winmm;
+    native ws2_32;
+    native user32;
+}

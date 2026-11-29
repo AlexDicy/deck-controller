@@ -1,0 +1,227 @@
+// Entry point: configuration commands over the probes.
+import @std.environment;
+import StringBuilder from @std.text.stringbuilder;
+import Atomic from @std.tasks;
+import config;
+import Path from @std.fs;
+
+external type HMIDIOUT;
+external type HWND;
+external type HANDLE;
+
+external from winmm {
+    midiInGetNumDevs() -> uint;
+    midiOutGetNumDevs() -> uint;
+    midiOutGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiInGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiOutOpen(out HMIDIOUT? handle, uint id, ulong callback, ulong instance, uint flags) -> uint;
+    midiOutShortMsg(HMIDIOUT handle, uint message) -> uint;
+    midiOutPrepareHeader(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutLongMsg(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutUnprepareHeader(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutClose(HMIDIOUT handle) -> uint;
+}
+
+external from user32 {
+    EnumWindows((shared (HWND, long) -> int) proc, long param) -> int;
+}
+
+external from libc {
+    CreateFileA(string name, uint access, uint share, HANDLE? security, uint disposition,
+                uint flags, HANDLE? templateFile) -> HANDLE;
+    GetLastError() -> uint;
+    SetLastError(uint code);
+    CloseHandle(HANDLE handle) -> int;
+    malloc(long size) -> long;
+    free(long block);
+    memcpy(long destination, byte[] source, long count) -> long;
+}
+
+external from ws2_32 {
+    WSAStartup(ushort version, byte[] data) -> int;
+    WSAGetLastError() -> int;
+    socket(int family, int type, int protocol) -> long;
+    connect(long sock, byte[] name, int nameLength) -> int;
+    closesocket(long sock) -> int;
+    WSACleanup() -> int;
+}
+
+// Configuration
+
+showConfigPath() {
+    print(config.configFile().toString());
+}
+
+showConfig() {
+    let settings = config.loadOrCreate();
+    print(settings.documentObject().toString("  "));
+}
+
+initConfig() {
+    let settings = config.loadOrCreate();
+    print("configuration: {config.configFile().toString()}");
+    print("device: {settings.deviceName()}");
+    print("mqtt host: '{settings.mqttHost()}' (fill this in)");
+    print("discord client id set: {!settings.discordClientId().isEmpty()}");
+}
+
+// Probes
+
+probeMidi() {
+    uint outs = midiOutGetNumDevs();
+    print("MIDI OUT devices: {outs}");
+    for (uint i = 0; i < outs; i++) {
+        byte[] caps = new byte[256];
+        uint result = midiOutGetDevCapsW(i, caps, 256);
+        print("  out {i}: result={result} name='{devName(caps)}'");
+    }
+    uint ins = midiInGetNumDevs();
+    print("MIDI IN devices: {ins}");
+    for (uint i = 0; i < ins; i++) {
+        byte[] caps = new byte[256];
+        uint result = midiInGetDevCapsW(i, caps, 256);
+        print("  in  {i}: result={result} name='{devName(caps)}'");
+    }
+}
+
+devName(byte[] caps) -> string {
+    let builder = new StringBuilder();
+    long at = 8;
+    while (at + 1 < caps.length) {
+        byte low = caps[at];
+        byte high = caps[at + 1];
+        if (low == 0 && high == 0) {
+            break;
+        }
+        builder.append(low as char);
+        at += 2;
+    }
+    return builder.toString();
+}
+
+// Capture-free lambda as a C callback.
+probeCallbackFree() {
+    int ok = EnumWindows((window, param) -> 1, 0);
+    print("capture-free: EnumWindows returned {ok}");
+}
+
+// Capturing lambda as a C callback (captures a shareable Atomic).
+probeCallbackCapture() {
+    let hits = new Atomic<long>(0);
+    int ok = EnumWindows((window, param) -> {
+        hits.increment();
+        return 1;
+    }, 0);
+    print("capturing: EnumWindows returned {ok}, ran {hits.read()} times");
+}
+
+probePipes() {
+    for (uint i = 0; i < 10; i++) {
+        string path = "\\\\.\\pipe\\discord-ipc-{i}";
+        SetLastError(0);
+        HANDLE handle = CreateFileA(path, 0xC0000000L as uint, 0, null, 3, 0, null);
+        uint error = GetLastError();
+        print("  discord-ipc-{i}: lastError={error}");
+        if (error == 0) {
+            CloseHandle(handle);
+        }
+    }
+}
+
+probeSocket() {
+    byte[] data = new byte[512];
+    int started = WSAStartup(514, data);
+    print("WSAStartup={started}");
+    long sock = socket(2, 1, 0);
+    print("socket={sock}");
+    if (sock == -1) {
+        print("socket error {WSAGetLastError()}");
+        WSACleanup();
+        return;
+    }
+    byte[] address = new byte[16];
+    address[0] = 2;
+    address[1] = 0;
+    address[2] = 0;
+    address[3] = 80;
+    address[4] = 1;
+    address[5] = 1;
+    address[6] = 1;
+    address[7] = 1;
+    int connected = connect(sock, address, 16);
+    print("connect={connected} (0 is success), err={WSAGetLastError()}");
+    closesocket(sock);
+    WSACleanup();
+}
+
+probeOpenOut() {
+    HMIDIOUT? handle = null;
+    uint result = midiOutOpen(out handle, 1, 0, 0, 0);
+    print("midiOutOpen(1) result={result} handle={handle != null}");
+    if (handle != null) {
+        uint message = (0x90 | (60 << 8) | (100 << 16)) as uint;
+        print("note on result={midiOutShortMsg(handle, message)}");
+        print("midiOutClose result={midiOutClose(handle)}");
+    }
+}
+
+// Writes `value` as eight little-endian bytes at `offset`.
+putPointer(byte[] buffer, long offset, long value) {
+    for (long i = 0; i < 8; i++) {
+        buffer[offset + i] = ((value >> (8 * i)) & 0xFF) as byte;
+    }
+}
+
+// Writes `value` as four little-endian bytes at `offset`.
+putUint(byte[] buffer, long offset, long value) {
+    for (long i = 0; i < 4; i++) {
+        buffer[offset + i] = ((value >> (8 * i)) & 0xFF) as byte;
+    }
+}
+
+// Can a SysEx message be sent? It needs a MIDIHDR whose lpData points at a data buffer, so the
+// pointer is obtained from malloc (declared as a long) and packed into the header by hand.
+probeSysex() {
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    print("midiOutOpen(1) = {opened}");
+    if (handle == null) {
+        return;
+    }
+    byte[] payload = [0xF0, 0x7D, 0x01, 0x02, 0xF7, 0];
+    long data = malloc(64);
+    memcpy(data, payload, 6);
+    print("data buffer at {data}");
+    byte[] header = new byte[120];
+    putPointer(header, 0, data);
+    putUint(header, 8, 6);
+    uint prepared = midiOutPrepareHeader(handle, header, 120);
+    print("midiOutPrepareHeader(120) = {prepared}");
+    uint sent = midiOutLongMsg(handle, header, 120);
+    print("midiOutLongMsg = {sent}");
+    print("midiOutUnprepareHeader = {midiOutUnprepareHeader(handle, header, 120)}");
+    free(data);
+    print("midiOutClose = {midiOutClose(handle)}");
+}
+
+main() -> int {
+    let args = environment.arguments();
+    string which = args.length > 0 ? args[0] : "config-path";
+    switch (which) {
+        "config-path" -> showConfigPath(),
+        "config-show" -> showConfig(),
+        "init-config" -> initConfig(),
+        "midi" -> probeMidi(),
+        "cbfree" -> probeCallbackFree(),
+        "cbcap" -> probeCallbackCapture(),
+        "pipes" -> probePipes(),
+        "sock" -> probeSocket(),
+        "open" -> probeOpenOut(),
+        "sysex" -> probeSysex(),
+        default -> {
+            showConfigPath();
+            probeMidi();
+        },
+    }
+    return 0;
+}

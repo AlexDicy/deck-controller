@@ -1,0 +1,78 @@
+import @std.testing;
+import Json from @std.json;
+import JsonBool from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+import Config from config;
+import config;
+
+test "an empty document reads as the defaults" {
+    let settings = new Config(new JsonObject());
+    try testing.assertEqual(settings.mqttPort(), 1883);
+    try testing.assertEqual(settings.mqttDiscoveryPrefix(), "homeassistant");
+    try testing.assertEqual(settings.mqttClientId(), "ef44-deck");
+    try testing.assertEqual(settings.deviceName(), "EF44");
+    try testing.assertEqual(settings.hostChannel(), 15);
+    try testing.assertEqual(settings.deviceChannel(), 0);
+    try testing.assertEqual(settings.ledProtocol(), "sysex");
+    try testing.assertEqual(settings.discordReconnectMillis(), 2000);
+    try testing.assertTrue(settings.discordEnabled());
+    try testing.assertTrue(settings.startMinimized());
+    try testing.assertEqual(settings.discordClientId(), "");
+}
+
+test "a value in the document wins over the default" {
+    let document = Config.defaultDocument();
+    let mqtt = document.get("mqtt")?.asObject() ?? new JsonObject();
+    mqtt.set("host", new JsonString("broker.local"));
+    mqtt.set("port", JsonNumber.of(8883));
+    mqtt.set("tls", new JsonBool(true));
+    mqtt.set("username", new JsonString("deck"));
+    let discord = document.get("discord")?.asObject() ?? new JsonObject();
+    discord.set("clientId", new JsonString("123"));
+    let midi = document.get("midi")?.asObject() ?? new JsonObject();
+    midi.set("hostChannel", JsonNumber.of(3));
+    let settings = new Config(document);
+    try testing.assertEqual(settings.mqttHost(), "broker.local");
+    try testing.assertEqual(settings.mqttPort(), 8883);
+    try testing.assertTrue(settings.mqttTls());
+    try testing.assertEqual(settings.mqttUsername(), "deck");
+    try testing.assertEqual(settings.discordClientId(), "123");
+    try testing.assertEqual(settings.hostChannel(), 3);
+    try testing.assertEqual(settings.mqttPassword(), "");
+}
+
+test "a key of the wrong kind falls back to its default" {
+    let document = Config.defaultDocument();
+    let mqtt = document.get("mqtt")?.asObject() ?? new JsonObject();
+    mqtt.set("port", new JsonString("not a number"));
+    let settings = new Config(document);
+    try testing.assertEqual(settings.mqttPort(), 1883);
+}
+
+test "the default document carries every section" {
+    let document = Config.defaultDocument();
+    try testing.assertTrue(document.contains("version"));
+    try testing.assertTrue(document.contains("midi"));
+    try testing.assertTrue(document.contains("led"));
+    try testing.assertTrue(document.contains("discord"));
+    try testing.assertTrue(document.contains("mqtt"));
+    try testing.assertTrue(document.contains("device"));
+    try testing.assertTrue(document.contains("ui"));
+    try testing.assertTrue(document.contains("mappings"));
+}
+
+test "the default document survives a round trip through text" {
+    let document = Config.defaultDocument();
+    let reparsed = (try Json.parse(document.toString("  "))).asObject() ?? new JsonObject();
+    let settings = new Config(reparsed);
+    try testing.assertEqual(settings.mqttPort(), 1883);
+    try testing.assertEqual(settings.mqttDiscoveryPrefix(), "homeassistant");
+    try testing.assertEqual(settings.maxBrightness(), 127);
+    try testing.assertEqual(settings.midiInPort(), "Intech Grid MIDI");
+}
+
+test "the configuration directory is named after the program" {
+    try testing.assertTrue(config.configDirectory().toString().contains("deck-controller"));
+}
