@@ -5,6 +5,11 @@ import Atomic from @std.tasks;
 import config;
 import mqtt;
 import ha;
+import discord;
+import Opcode from discord;
+import Message from discord;
+import JsonObject from @std.json;
+import JsonBool from @std.json;
 import Frame from mqtt;
 import PacketKind from mqtt;
 import ConnectResult from mqtt;
@@ -34,6 +39,11 @@ external from user32 {
 external from libc {
     CreateFileA(string name, uint access, uint share, HANDLE? security, uint disposition,
                 uint flags, HANDLE? templateFile) -> HANDLE;
+    ReadFile(HANDLE handle, byte[] buffer, uint length, out uint read, HANDLE? overlapped) -> int;
+    WriteFile(HANDLE handle, byte[] buffer, uint length, out uint written, HANDLE? overlapped) -> int;
+    PeekNamedPipe(HANDLE handle, long buffer, uint size, long read, out uint available,
+                  long left) -> int;
+    Sleep(uint milliseconds);
     GetLastError() -> uint;
     SetLastError(uint code);
     CloseHandle(HANDLE handle) -> int;
@@ -412,6 +422,106 @@ mqttLiveTest() -> int {
     return failures;
 }
 
+// Writes a frame and returns the first reply's payload, waiting up to `attempts` fiftieths of a
+// second for it. Polling rather than a blocking read, so a Discord that never answers cannot hang.
+discordRoundTrip(HANDLE pipe, byte[] request, int attempts) -> string? {
+    uint written = 0;
+    WriteFile(pipe, request, request.length as uint, out written, null);
+    byte[] reply = new byte[8192];
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        uint available = 0;
+        PeekNamedPipe(pipe, 0, 0, 0, out available, 0);
+        if (available > 0) {
+            uint read = 0;
+            ReadFile(pipe, reply, 8192, out read, null);
+            Message? message = discord.readMessage(reply, read as long);
+            if (message == null) {
+                return null;
+            }
+            return message.payload;
+        }
+        Sleep(50);
+    }
+    return null;
+}
+
+// Talks to the running Discord over its IPC pipe: open it, handshake, print the reply. The reply
+// is read only once the pipe says it has bytes, so a Discord that never answers cannot hang this.
+discordProbe() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    bool placeholder = clientId.isEmpty();
+    if (placeholder) {
+        clientId = "0";
+    }
+    string shown = placeholder ? "(none in config, so a placeholder)" : clientId;
+    print("client id: {shown}");
+
+    int found = -1;
+    for (int i = 0; i < 10; i++) {
+        string candidate = "\\\\.\\pipe\\discord-ipc-{i}";
+        SetLastError(0);
+        HANDLE probe = CreateFileA(candidate, 0xC0000000L as uint, 0, null, 3, 0, null);
+        if (GetLastError() == 0) {
+            CloseHandle(probe);
+            found = i;
+            break;
+        }
+    }
+    if (found < 0) {
+        print("Discord is not running: none of \\\\.\\pipe\\discord-ipc-0..9 opens");
+        return 1;
+    }
+    string path = "\\\\.\\pipe\\discord-ipc-{found}";
+    HANDLE pipe = CreateFileA(path, 0xC0000000L as uint, 0, null, 3, 0, null);
+    print("opened {path}");
+
+    byte[] request = discord.handshake(clientId);
+    string? hello = discordRoundTrip(pipe, request, 200);
+    if (hello == null) {
+        print("no reply to the handshake within 10 seconds");
+        CloseHandle(pipe);
+        return 1;
+    }
+    print("handshake -> command '{discord.commandOf(hello)}', event '{discord.eventOf(hello)}'");
+
+    // Read the current voice settings. This changes nothing.
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("get-1"), 100);
+    if (current == null) {
+        print("GET_VOICE_SETTINGS got no reply");
+    } else {
+        print("GET_VOICE_SETTINGS -> {current}");
+    }
+    bool muted = discord.dataFlag(current ?? "", "mute", false);
+    bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+    print("current state: mute={muted} deaf={deafened}");
+
+    // Set them back to what they already are, so the write path is proved without changing
+    // anything audibly on a live client.
+    JsonObject same = new JsonObject();
+    same.set("mute", new JsonBool(muted));
+    same.set("deaf", new JsonBool(deafened));
+    string? echo = discordRoundTrip(pipe, discord.setVoiceSettings(same, "set-1"), 100);
+    if (echo == null) {
+        print("SET_VOICE_SETTINGS got no reply");
+    } else {
+        print("SET_VOICE_SETTINGS -> command '{discord.commandOf(echo)}', "
+            + "event '{discord.eventOf(echo)}'");
+    }
+
+    // Subscribe, which is what will keep the LEDs in step with Discord's own state.
+    string? subscribed = discordRoundTrip(pipe,
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "sub-1"), 100);
+    if (subscribed == null) {
+        print("SUBSCRIBE got no reply");
+    } else {
+        print("SUBSCRIBE -> command '{discord.commandOf(subscribed)}', "
+            + "event '{discord.eventOf(subscribed)}'");
+    }
+    CloseHandle(pipe);
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -428,6 +538,7 @@ main() -> int {
         "sysex" -> probeSysex(),
         "mqtt-selftest" -> mqttSelfTest(),
         "mqtt-live" -> mqttLiveTest(),
+        "discord" -> discordProbe(),
         default -> {
             showConfigPath();
             probeMidi();

@@ -1,0 +1,140 @@
+// Discord RPC over the local IPC pipe.
+//
+// The framing (from the RPC documentation) is four little-endian bytes of opcode, four little-
+// endian bytes of payload length, then the JSON payload. Nothing here opens the pipe, so the
+// framing can be tested on its own.
+import Json from @std.json;
+import JsonError from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+import List from @std.collections.list;
+
+// The frame opcodes.
+export enum Opcode {
+    Handshake = 0,
+    Frame = 1,
+    Close = 2,
+    Ping = 3,
+    Pong = 4,
+}
+
+// The RPC version the handshake names.
+export rpcVersion() -> int {
+    return 1;
+}
+
+// One frame: the opcode and the payload length, each four little-endian bytes, then the payload.
+export frame(Opcode opcode, string payload) -> byte[] {
+    byte[] body = payload.toBytes().toArray();
+    long op = opcode as long;
+    let out = new List<byte>();
+    for (long i = 0; i < 4; i++) {
+        out.push(((op >> (8 * i)) & 0xFF) as byte);
+    }
+    for (long i = 0; i < 4; i++) {
+        out.push(((body.length >> (8 * i)) & 0xFF) as byte);
+    }
+    for (byte value in body) {
+        out.push(value);
+    }
+    return out.toArray();
+}
+
+// The handshake, which names the RPC version and the application id. Discord answers with a FRAME
+// carrying the READY event when the id is accepted.
+export handshake(string clientId) -> byte[] {
+    JsonObject payload = new JsonObject();
+    payload.set("v", JsonNumber.of(1));
+    payload.set("client_id", new JsonString(clientId));
+    return frame(Opcode.Handshake, payload.toString());
+}
+
+// A command frame: `cmd` with `args`, tagged with `nonce` so the reply can be matched to it.
+export command(string cmd, JsonObject args, string nonce) -> byte[] {
+    JsonObject payload = new JsonObject();
+    payload.set("cmd", new JsonString(cmd));
+    payload.set("args", args);
+    payload.set("nonce", new JsonString(nonce));
+    return frame(Opcode.Frame, payload.toString());
+}
+
+// SUBSCRIBE, which asks for an event by name. This is what keeps the LED state in step with
+// Discord's own voice settings.
+export subscribe(string event, string nonce) -> byte[] {
+    JsonObject payload = new JsonObject();
+    payload.set("cmd", new JsonString("SUBSCRIBE"));
+    payload.set("evt", new JsonString(event));
+    payload.set("args", new JsonObject());
+    payload.set("nonce", new JsonString(nonce));
+    return frame(Opcode.Frame, payload.toString());
+}
+
+// SET_VOICE_SETTINGS, which is how mute and deafen are toggled. The caller fills in "mute" and
+// "deaf" under `settings`.
+export setVoiceSettings(JsonObject settings, string nonce) -> byte[] {
+    return command("SET_VOICE_SETTINGS", settings, nonce);
+}
+
+// GET_VOICE_SETTINGS, whose reply carries the current mute and deafen state.
+export getVoiceSettings(string nonce) -> byte[] {
+    return command("GET_VOICE_SETTINGS", new JsonObject(), nonce);
+}
+
+// One frame as it arrived, and how many bytes it takes up.
+export struct Message {
+    export const Opcode? opcode;
+    export const string payload;
+    export const long size;
+}
+
+// Reads the frame at the start of `data`, or null when the bytes so far are short of a whole one.
+export readMessage(byte[] data, long length) -> Message? {
+    if (length < 8) {
+        return null;
+    }
+    long opcode = 0;
+    long size = 0;
+    for (long i = 0; i < 4; i++) {
+        opcode = opcode | ((data[i] as long) << (8 * i));
+        size = size | ((data[4 + i] as long) << (8 * i));
+    }
+    if (8 + size > length) {
+        return null;
+    }
+    byte[] body = new byte[size];
+    for (long i = 0; i < size; i++) {
+        body[i] = data[8 + i];
+    }
+    return {
+        opcode: (opcode as int) as? Opcode,
+        payload: string.fromBytesLossy(body),
+        size: 8 + size,
+    };
+}
+
+// The command a payload names, or an empty string when it names none. This is how a reply is told
+// apart from an event.
+export commandOf(string payload) -> string {
+    return field(payload, "cmd");
+}
+
+// The event a payload names, or an empty string when it names none.
+export eventOf(string payload) -> string {
+    return field(payload, "evt");
+}
+
+// A boolean under the payload's `data`, or `fallback` when it is absent. Mute and deafen live there.
+export dataFlag(string payload, string name, bool fallback) -> bool {
+    return (try Json.parse(payload)).asObject()?.get("data")?.asObject()?.get(name)?.asBool()
+        ?? fallback;
+} catch (JsonError unreadable) {
+    return fallback;
+}
+
+// A top-level string field of a payload, or an empty string when it is absent or not a string.
+field(string payload, string name) -> string {
+    return (try Json.parse(payload)).asObject()?.get(name)?.asString() ?? "";
+} catch (JsonError unreadable) {
+    return "";
+}

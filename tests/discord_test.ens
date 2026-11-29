@@ -1,0 +1,87 @@
+import @std.testing;
+import JsonBool from @std.json;
+import JsonObject from @std.json;
+import discord;
+import Opcode from discord;
+import Message from discord;
+
+test "a frame is four bytes of opcode, four of length, then the payload" {
+    byte[] bytes = discord.frame(Opcode.Handshake, "hi");
+    try testing.assertEqual(bytes.length, 10);
+    try testing.assertEqual(bytes[0], 0x00 as byte);
+    try testing.assertEqual(bytes[1], 0x00 as byte);
+    try testing.assertEqual(bytes[2], 0x00 as byte);
+    try testing.assertEqual(bytes[3], 0x00 as byte);
+    try testing.assertEqual(bytes[4], 0x02 as byte);
+    try testing.assertEqual(bytes[5], 0x00 as byte);
+    try testing.assertEqual(bytes[8], 0x68 as byte);
+    try testing.assertEqual(bytes[9], 0x69 as byte);
+}
+
+test "a frame opcode reaches beyond the first byte" {
+    byte[] bytes = discord.frame(Opcode.Pong, "");
+    try testing.assertEqual(bytes[0], 0x04 as byte);
+    try testing.assertEqual(bytes[1], 0x00 as byte);
+    try testing.assertEqual(bytes.length, 8);
+}
+
+test "the handshake names the version and the application id" {
+    byte[] bytes = discord.handshake("123456789012345678");
+    Message? read = discord.readMessage(bytes, bytes.length);
+    if (read == null) {
+        try testing.assertTrue(false);
+    } else {
+        try testing.assertEqual(read.opcode ?? Opcode.Close, Opcode.Handshake);
+        try testing.assertEqual(read.size, bytes.length);
+        try testing.assertTrue(read.payload.contains("\"v\": 1"));
+        try testing.assertTrue(read.payload.contains("123456789012345678"));
+    }
+}
+
+test "a command carries the command, its arguments and the nonce" {
+    byte[] bytes = discord.getVoiceSettings("abc");
+    Message? read = discord.readMessage(bytes, bytes.length);
+    if (read == null) {
+        try testing.assertTrue(false);
+    } else {
+        try testing.assertEqual(read.opcode ?? Opcode.Close, Opcode.Frame);
+        try testing.assertEqual(discord.commandOf(read.payload), "GET_VOICE_SETTINGS");
+        try testing.assertTrue(read.payload.contains("\"nonce\": \"abc\""));
+    }
+}
+
+test "muting is a set voice settings command" {
+    let settings = new JsonObject();
+    settings.set("mute", new JsonBool(true));
+    byte[] bytes = discord.setVoiceSettings(settings, "n1");
+    Message? read = discord.readMessage(bytes, bytes.length);
+    if (read == null) {
+        try testing.assertTrue(false);
+    } else {
+        try testing.assertEqual(discord.commandOf(read.payload), "SET_VOICE_SETTINGS");
+        try testing.assertTrue(read.payload.contains("\"mute\": true"));
+    }
+}
+
+test "a subscribe names its event" {
+    byte[] bytes = discord.subscribe("VOICE_SETTINGS_UPDATE", "s1");
+    Message? read = discord.readMessage(bytes, bytes.length);
+    if (read == null) {
+        try testing.assertTrue(false);
+    } else {
+        try testing.assertEqual(discord.commandOf(read.payload), "SUBSCRIBE");
+        try testing.assertEqual(discord.eventOf(read.payload), "VOICE_SETTINGS_UPDATE");
+    }
+}
+
+test "a short buffer is not yet a message" {
+    byte[] bytes = discord.handshake("123");
+    try testing.assertTrue(discord.readMessage(bytes, 4) == null);
+    try testing.assertTrue(discord.readMessage(bytes, bytes.length - 1) == null);
+}
+
+test "a payload that is not JSON names nothing" {
+    try testing.assertEqual(discord.commandOf("not json"), "");
+    try testing.assertEqual(discord.eventOf(""), "");
+    try testing.assertEqual(discord.commandOf("[]"), "");
+}
