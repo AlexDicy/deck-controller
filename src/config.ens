@@ -147,6 +147,12 @@ public final class Config {
         return this.stringAt("discord", "accessToken", "");
     }
 
+    // The refresh token Discord issues with every exchange. It renews an access token without
+    // asking the user again, which matters because an access token lasts seven days.
+    public discordRefreshToken() -> string {
+        return this.stringAt("discord", "refreshToken", "");
+    }
+
     // How long to wait before re-opening the pipe after it drops.
     public discordReconnectMillis() -> int {
         return this.intAt("discord", "reconnectMillis", 2000);
@@ -237,6 +243,7 @@ public final class Config {
         discord.set("clientId", new JsonString(""));
         discord.set("clientSecret", new JsonString(""));
         discord.set("accessToken", new JsonString(""));
+        discord.set("refreshToken", new JsonString(""));
         discord.set("reconnectMillis", JsonNumber.of(2000));
         document.set("discord", discord);
 

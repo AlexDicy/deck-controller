@@ -13,6 +13,8 @@ import http;
 import HttpError from http;
 import FileSystemError from @std.fs.error;
 import JsonObject from @std.json;
+import Json from @std.json;
+import JsonError from @std.json;
 import JsonBool from @std.json;
 import Frame from mqtt;
 import PacketKind from mqtt;
@@ -787,8 +789,25 @@ discordConnect() -> int {
     print("handshake -> event '{discord.eventOf(hello ?? "")}'");
 
     string token = settings.discordAccessToken();
-    if (!token.isEmpty()) {
+    string refreshToken = settings.discordRefreshToken();
+    if (!token.isEmpty() && !refreshToken.isEmpty()) {
         print("using the access token already in the configuration");
+    } else if (token.isEmpty() && !refreshToken.isEmpty() && !secret.isEmpty()) {
+        print("no access token; renewing it from the refresh token");
+        string renewed = try discord.refresh(clientId, secret, refreshToken);
+        token = discord.accessTokenOf(renewed) ?? "";
+        if (token.isEmpty()) {
+            print("the renewal returned no access token");
+            CloseHandle(pipe);
+            return 1;
+        }
+        settings.setString("discord", "accessToken", token);
+        string rotated = discord.refreshTokenOf(renewed) ?? "";
+        if (!rotated.isEmpty()) {
+            settings.setString("discord", "refreshToken", rotated);
+        }
+        try settings.save(config.configFile());
+        print("renewed the access token without asking you again");
     } else {
         if (secret.isEmpty()) {
             print("no discord.clientSecret in the configuration, so the exchange cannot run");
@@ -814,8 +833,12 @@ discordConnect() -> int {
         string tokenLength = (token.length as long).toString();
         print("the exchange returned an access token of {tokenLength} characters");
         settings.setString("discord", "accessToken", token);
+        string issued = discord.refreshTokenOf(response) ?? "";
+        if (!issued.isEmpty()) {
+            settings.setString("discord", "refreshToken", issued);
+            print("and a refresh token, so an expired access token never needs a new consent");
+        }
         try settings.save(config.configFile());
-        print("cached it in discord.accessToken, so this happens only once");
     }
 
     string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "auth-2"), 100);
@@ -855,6 +878,122 @@ discordConnect() -> int {
     return 1;
 }
 
+// What a token response actually contains, with values withheld: whether Discord issued a refresh
+// token, and how long the access token lasts. That decides whether an expired token can be renewed
+// without going through AUTHORIZE again.
+discordTokenShape() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    if (clientId.isEmpty() || secret.isEmpty()) {
+        print("discord.clientId and discord.clientSecret are both needed");
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+    string? granted = discordRoundTrip(pipe, discord.authorize(clientId, "shape-1"), 600);
+    string code = discord.dataText(granted ?? "", "code") ?? "";
+    if (code.isEmpty()) {
+        print("AUTHORIZE returned no code");
+        CloseHandle(pipe);
+        return 1;
+    }
+    string response = try discord.exchangeCode(clientId, secret, code);
+    CloseHandle(pipe);
+
+    JsonObject? parsed = (try Json.parse(response)).asObject();
+    if (parsed == null) {
+        print("the response was not a JSON object: {response}");
+        return 1;
+    }
+    print("the token response carries these keys:");
+    for (let member in parsed) {
+        print("  - {member.key}");
+    }
+    long seconds = parsed.get("expires_in")?.asLong() ?? -1;
+    if (seconds >= 0) {
+        print("access token lifetime: {seconds} seconds");
+    } else {
+        print("access token lifetime: the response names none");
+    }
+    string? refresh = parsed.get("refresh_token")?.asString();
+    print("refresh token present: {refresh != null}");
+    if (refresh != null) {
+        string refreshLength = (refresh.length as long).toString();
+        print("refresh token length: {refreshLength}");
+    }
+    return 0;
+} catch (HttpError problem) {
+    print("the HTTPS exchange failed: {problem.message}");
+    return 1;
+} catch (JsonError problem) {
+    print("the response was not JSON: {problem.message}");
+    return 1;
+}
+
+// Proves the renewal path: gets a new access token from the refresh token, which is what an expired
+// token needs, with no consent dialog and no AUTHORIZE.
+discordRenew() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    string refreshToken = settings.discordRefreshToken();
+    if (clientId.isEmpty() || secret.isEmpty()) {
+        print("discord.clientId and discord.clientSecret are both needed");
+        return 1;
+    }
+    if (refreshToken.isEmpty()) {
+        print("no discord.refreshToken yet; run 'discord-connect' once to obtain one");
+        return 1;
+    }
+    print("renewing with the refresh token, with no AUTHORIZE");
+    string response = try discord.refresh(clientId, secret, refreshToken);
+    string token = discord.accessTokenOf(response) ?? "";
+    if (token.isEmpty()) {
+        print("the renewal failed: {response}");
+        return 1;
+    }
+    string tokenLength = (token.length as long).toString();
+    print("renewed: an access token of {tokenLength} characters");
+    settings.setString("discord", "accessToken", token);
+    string rotated = discord.refreshTokenOf(response) ?? "";
+    if (!rotated.isEmpty()) {
+        settings.setString("discord", "refreshToken", rotated);
+        print("the refresh token rotated, so the new one is stored");
+    }
+    try settings.save(config.configFile());
+    print("saved both tokens");
+
+    // Prove the renewed token is accepted by the RPC server.
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running, so the token could not be tried");
+        return 0;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "renew-1"), 100);
+    print("AUTHENTICATE -> event '{discord.eventOf(authenticated ?? "")}'");
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("renew-2"), 100);
+    print("GET_VOICE_SETTINGS -> event '{discord.eventOf(current ?? "")}', "
+        + "mute={discord.dataFlag(current ?? "", "mute", false)}");
+    CloseHandle(pipe);
+    return 0;
+} catch (HttpError problem) {
+    print("the renewal failed over HTTPS: {problem.message}");
+    return 1;
+} catch (FileSystemError problem) {
+    print("could not save the configuration: {problem.message}");
+    return 1;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -876,6 +1015,8 @@ main() -> int {
         "ha-publish" -> haPublish(),
         "discord-token" -> discordToken(),
         "discord-connect" -> discordConnect(),
+        "discord-token-shape" -> discordTokenShape(),
+        "discord-renew" -> discordRenew(),
         default -> {
             showConfigPath();
             probeMidi();

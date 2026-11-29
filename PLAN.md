@@ -171,6 +171,20 @@ consent and the exchange happen once rather than at every start.
 What is left for Discord is application code, not protocol. A toggle that is *not* idempotent has
 deliberately not been exercised: flipping the live client's mute was not something to do unannounced.
 
+### Token lifetime and renewal
+
+The exchange response carries `token_type`, `access_token`, `expires_in`, `refresh_token` and
+`scope`. `expires_in` is **604800 seconds — seven days** — and a refresh token comes back with it.
+
+So an expired access token does **not** need consent again. `discord.refresh` trades the refresh
+token for a new access token at the same endpoint with `grant_type=refresh_token`, and the refresh
+token rotates on each use, so the new one is stored. Verified end to end: `discord-renew` renewed
+without `AUTHORIZE`, and the renewed token was accepted by `AUTHENTICATE` and `GET_VOICE_SETTINGS`.
+
+`discord-connect` picks the cheapest path automatically: cached access token, else refresh, else a
+full `AUTHORIZE`. A fresh consent is only needed if the refresh token is itself revoked — for
+instance by removing the app's access in Discord's settings — or if it expires.
+
 ## Open questions
 
 - The callback blocker (#327): fix in Ens (then MIDI input and the native window are plain Ens), or

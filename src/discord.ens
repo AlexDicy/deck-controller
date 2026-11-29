@@ -126,6 +126,22 @@ export tokenErrorOf(string response) -> string {
     return "";
 }
 
+// The refresh token a token response carries, or null when it carries none.
+export refreshTokenOf(string response) -> string? {
+    return (try Json.parse(response)).asObject()?.get("refresh_token")?.asString();
+} catch (JsonError unreadable) {
+    return null;
+}
+
+// Renews an access token without asking the user again. Discord issues a refresh token with every
+// exchange, and an access token lasts seven days, so this is the cheap path once consent is given.
+export refresh(string clientId, string clientSecret, string refreshToken) -> string throws HttpError {
+    string body = http.field("client_id", clientId) + "&" + http.field("client_secret", clientSecret)
+        + "&" + http.field("grant_type", "refresh_token")
+        + "&" + http.field("refresh_token", refreshToken);
+    return try http.postForm("discord.com", 443, "/api/oauth2/token", body);
+}
+
 // One frame as it arrived, and how many bytes it takes up.
 export struct Message {
     export const Opcode? opcode;
