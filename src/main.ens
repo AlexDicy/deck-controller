@@ -1211,6 +1211,17 @@ runDaemon() -> int {
     string deafTopic = ha.commandTopic(base, "deaf");
     string muteState = ha.stateTopic(base, "mute");
     string deafState = ha.stateTopic(base, "deaf");
+    string brightnessTopic = ha.commandTopic(base, "brightness");
+    string ledTopic = ha.commandTopic(base, "led");
+
+    // The LEDs, and the out port that drives them. A deck that cannot open the port still bridges
+    // Discord, so this is reported rather than fatal.
+    LedDeck leds = deck();
+    HMIDIOUT? midi = null;
+    uint midiOpened = midiOutOpen(out midi, 1, 0, 0, 0);
+    if (midiOpened != 0 || midi == null) {
+        log("led: could not open the EF44 output, result {midiOpened}");
+    }
 
     byte[] startup = new byte[512];
     if (WSAStartup(514, startup) != 0) {
@@ -1250,6 +1261,18 @@ runDaemon() -> int {
             ha.switchConfig("Deafen", "ef44_deaf", base, "deaf", "ON", "OFF", device), true);
         send(sock, mutePacket, mutePacket.length as int, 0);
         send(sock, deafPacket, deafPacket.length as int, 0);
+        byte[] brightnessPacket = mqtt.publishText(
+            ha.discoveryTopic(prefix, "number", node, "brightness"),
+            ha.numberConfig("LED brightness", "ef44_brightness", base, "brightness", 0, 100, 1,
+                "slider", device), true);
+        byte[] ledPacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "led"),
+            ha.switchConfig("LED", "ef44_led", base, "led", "ON", "OFF", device), true);
+        send(sock, brightnessPacket, brightnessPacket.length as int, 0);
+        send(sock, ledPacket, ledPacket.length as int, 0);
+        byte[] ledOn = mqtt.publishText(ha.stateTopic(base, "led"), "ON", true);
+        byte[] brightnessState = mqtt.publishText(ha.stateTopic(base, "brightness"), "100", true);
+        send(sock, ledOn, ledOn.length as int, 0);
+        send(sock, brightnessState, brightnessState.length as int, 0);
         byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
         send(sock, online, online.length as int, 0);
         byte[] subscribePacket = mqtt.subscribe(1, base + "/+/set");
@@ -1320,6 +1343,24 @@ runDaemon() -> int {
                         deafened = payload == "ON";
                         changed = true;
                         log("ha -> discord: deaf={deafened}");
+                    } else if (topic == brightnessTopic) {
+                        long? percent = parse.parseLong(payload);
+                        if (percent != null) {
+                            if (midi != null) {
+                                sendAll(midi, leds.setAll(percent as int));
+                            }
+                            log("led: every LED to {percent}%");
+                        }
+                    } else if (topic == ledTopic) {
+                        if (midi != null) {
+                            if (payload == "ON") {
+                                sendAll(midi, leds.restore());
+                                log("led: restored");
+                            } else {
+                                sendAll(midi, leds.blank());
+                                log("led: blanked");
+                            }
+                        }
                     }
                 }
                 if (changed) {
