@@ -28,7 +28,11 @@ Toolchain: `ens 0.18.0-beta windows/x64` in PATH; a hand-written package builds 
 | `EnumWindows` with an Ens lambda as the C callback | **segfault** (capture-free and capturing) |
 | SysEx out: `midiOutPrepareHeader` + `midiOutLongMsg` + `midiOutUnprepareHeader` | all return 0 → **SysEx LED messages are possible** |
 | Config file location | `C:\Users\Alex\AppData\Roaming\deck-controller\config.json`, written and read back |
-| `ens test` | 10/10 pass |
+| Discord IPC handshake against the live client | opcode 1, `DISPATCH` / `READY` — the app id in the config is accepted |
+| Discord `GET`/`SET_VOICE_SETTINGS` and `SUBSCRIBE` | **all refused: `code 4006, "Not authenticated or invalid scope"`** |
+| MQTT against `test.mosquitto.org:1883` | connect, subscribe, publish and read back, ping — 0 failures |
+| Per-user logon task | registered, inspected and removed; `MSFT_TaskLogonTrigger`, Limited, hidden |
+| `ens test` | 37/37 pass |
 
 Two marshalling facts learned the hard way:
 
@@ -141,9 +145,33 @@ No service — Discord IPC lives in the user's session, so **start at logon** is
 - **Discord IPC** runs under a supervisor that re-opens the pipe with backoff and re-subscribes, so
   a Discord restart or update recovers on its own.
 
+## Blocker: Discord commands need AUTHORIZE
+
+The pipe, the framing and the handshake all work — `READY` comes back — but every command is refused
+with `code 4006, "Not authenticated or invalid scope"`. Discord's documentation confirms this:
+commands require an `AUTHORIZE` first, and "we currently do not allow access to RPC for unapproved
+apps without being on the game's list of testers".
+
+`AUTHORIZE` costs three things: a registered application, one click through Discord's consent modal,
+and — per the documentation — exchanging the returned code at `https://discord.com/api/oauth2/token`,
+which means an HTTPS client. WinHTTP (`WinHttpOpen`, `WinHttpSendRequest`, `WinHttpReadData`) is
+callback-free and would go through the FFI, so this is a size to pay rather than a wall.
+
+Paths, in the order worth trying:
+
+1. **AUTHORIZE, then cache the token** in the config so consent is genuinely one-off. Needs the app
+   approved, or the account on its tester list.
+2. **Simulate Discord's global mute/deafen hotkeys** with `SendInput` (user32, callback-free). No
+   authentication at all — but no state to read back, so the LEDs could not follow Discord.
+3. Mixed: hotkeys to control, RPC to observe, if a token ever becomes available.
+
+Not yet tested: what `AUTHORIZE` actually returns here, because it raises a consent modal on the
+running client and that should not be triggered unannounced.
+
 ## Open questions
 
 - The callback blocker (#327): fix in Ens (then MIDI input and the native window are plain Ens), or
   route around it. Alex is working on the Ens side.
 - The native settings window is confirmed as the UI; it waits on the callback fix.
+- Which Discord path to take, above.
 
