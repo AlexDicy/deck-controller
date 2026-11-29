@@ -148,6 +148,29 @@ No service — Discord IPC lives in the user's session, so **start at logon** is
 - **Discord IPC** runs under a supervisor that re-opens the pipe with backoff and re-subscribes, so
   a Discord restart or update recovers on its own.
 
+## The Grid Editor profile
+
+No Lua is needed. The per-element MIDI block alone is enough for the host to drive that element's
+LED, once four things are right. All of this was established by experiment against the panel, not
+from documentation:
+
+- **"Sync LED intensity" must be enabled per element *and per layer*.** An encoder's LED is the
+  **Encoder** layer (2); a fader's is the button/potmeter layer (1). Enabling it for the wrong layer
+  does nothing, silently — which is why the faders answered and the encoders did not.
+- **"Update intensity automatically" must be off** for the layer the host owns, or the element
+  re-asserts its own intensity from its value and the LED snaps back within a frame.
+- **The Simple Color gradient needs a colour stop at the low end.** With a single stop, low
+  intensities resolve to black, so the LED looks dead until the value crosses the stop. This
+  presents exactly as "it only works after turning the knob once".
+- **The final colour is a mix of both layers**, so a red layer 1 tints a blue layer 2. Set the other
+  layer's intensity to 0 when only one should show.
+
+Controllers are auto-numbered on channel 0: System 31, encoders 32–35, faders 36–39, so
+`element = controller - 32`.
+
+Brightness over CC is the MIDI range (0–127), while `led_value` takes 0–255, so the host's 100% is
+about half the panel's maximum unless the profile doubles it.
+
 ## Discord: working
 
 The whole path is proved against the live client:
