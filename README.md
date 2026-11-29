@@ -26,11 +26,30 @@ PLAN.md              findings, architecture, phases, open questions
 
 ## Build and test
 
+The per-application volume helper is C, because WASAPI is COM and a COM call is an indirect call
+through a vtable slot that Ens cannot make. So the build has two halves:
+
 ```sh
-ens build           # writes controller.exe
-ens test            # runs the unit tests
-ens check           # problems only
+build.cmd        # builds tools/mixer.lib, then controller.exe
+dev.cmd test     # runs the unit tests
+dev.cmd check    # problems only
+dev.cmd build    # just the Ens half
 ```
+
+`dev.cmd` is what puts `tools` on the linker's `LIB` path; plain `ens build` cannot find `mixer.lib`.
+
+## Mixer
+
+Per-application volume, keyed on the executable's base name so it survives updates — Discord keeps
+itself in versioned folders, but the process is always `Discord.exe`.
+
+```sh
+./controller.exe mix-list                    # every audio session, with its name and level
+./controller.exe mix-set Discord.exe 45      # every session of that name
+./controller.exe mix-mute Discord.exe 1
+```
+
+A name matches every session that owns it, because one application can open several sessions.
 
 ## Configuration
 

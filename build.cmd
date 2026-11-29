@@ -5,5 +5,4 @@ setlocal
 cd /d "%~dp0"
 call tools\build-mixer.cmd
 if errorlevel 1 exit /b 1
-set LIB=%~dp0tools
-call ens build %*
+call dev.cmd build %*
