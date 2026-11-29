@@ -1,0 +1,136 @@
+// The level the deck wants for each application, remembered here rather than left to Windows.
+//
+// Windows does persist per-application levels, but under a key derived from the application's own
+// identity — and Discord installs into a versioned folder, so an update makes it forget. Keeping the
+// level here means a session that appears after an update is put back the way the deck had it.
+import Path from @std.fs;
+import FileSystemError from @std.fs.error;
+import Json from @std.json;
+import JsonError from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import config;
+
+// The levels file, beside the configuration.
+export volumeFile() -> Path {
+    return config.configDirectory().join("volume.json");
+}
+
+// Whether two names match, ignoring ASCII case. A session's name is whatever Windows reports, which
+// need not match the spelling in the file.
+sameName(string left, string right) -> bool {
+    if (left.length != right.length) {
+        return false;
+    }
+    for (long i = 0; i < left.length; i++) {
+        byte first = left.byteAt(i);
+        byte second = right.byteAt(i);
+        if (first >= 65 && first <= 90) {
+            first = first + 32;
+        }
+        if (second >= 65 && second <= 90) {
+            second = second + 32;
+        }
+        if (first != second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The stored levels, keyed by executable name.
+export final class Levels {
+    JsonObject document;
+
+    public constructor(this.document);
+
+    levels() -> JsonObject {
+        JsonObject? found = this.document.get("levels")?.asObject();
+        if (found != null) {
+            return found;
+        }
+        JsonObject made = new JsonObject();
+        this.document.set("levels", made);
+        return made;
+    }
+
+    // The level wanted for `executable`, or null when none is stored.
+    public levelFor(string executable) -> long? {
+        JsonObject all = this.levels();
+        long? exact = all.get(executable)?.asLong();
+        if (exact != null) {
+            return exact;
+        }
+        for (let member in all) {
+            if (sameName(member.key, executable)) {
+                long? found = member.value.asLong();
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    // Stores a level, replacing an entry that differs only in case so the file never grows two keys
+    // for one application.
+    public setLevel(string executable, int percent) {
+        JsonObject all = this.levels();
+        string? existing = null;
+        for (let member in all) {
+            if (sameName(member.key, executable)) {
+                existing = member.key;
+            }
+        }
+        if (existing != null) {
+            all.set(existing, JsonNumber.of(percent as long));
+            return;
+        }
+        all.set(executable, JsonNumber.of(percent as long));
+    }
+
+    public static load(Path file) -> Levels throws FileSystemError, JsonError {
+        JsonObject? object = (try Json.parse(try file.readText())).asObject();
+        if (object == null) {
+            throw new JsonError("the levels file must hold a JSON object", 0, 1, 1);
+        }
+        return new Levels(object);
+    }
+
+    public save(Path file) throws FileSystemError {
+        Path? directory = file.parent();
+        if (directory != null) {
+            try directory.createDirectories();
+        }
+        try file.writeTextAtomic(this.document.toString("  ") + "\n");
+    }
+}
+
+// The level stored for `executable`, or null when none is or the file cannot be read.
+public storedLevel(string executable) -> long? {
+    Path file = volumeFile();
+    if (!file.exists()) {
+        return null;
+    }
+    Levels levels = try Levels.load(file);
+    return levels.levelFor(executable);
+} catch (FileSystemError problem) {
+    return null;
+} catch (JsonError problem) {
+    return null;
+}
+
+// Remembers a level and writes it, so a session that appears later is put back to it.
+public rememberLevel(string executable, int percent) {
+    Path file = volumeFile();
+    Levels levels = new Levels(new JsonObject());
+    if (file.exists()) {
+        levels = try Levels.load(file);
+    }
+    levels.setLevel(executable, percent);
+    try levels.save(file);
+} catch (FileSystemError problem) {
+    eprint("could not store the level for {executable}: {problem.message}");
+} catch (JsonError problem) {
+    eprint("could not read the levels file: {problem.message}");
+}

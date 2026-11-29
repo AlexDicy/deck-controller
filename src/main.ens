@@ -12,6 +12,7 @@ import deck;
 import mqtt;
 import mixer;
 import Session from mixer;
+import volume;
 import ha;
 import @std.text.parse;
 import discord;
@@ -1249,6 +1250,7 @@ runDaemon() -> int {
     }
 
     int brightness = 100;
+    List<long> seen = new List<long>();
     int running = 1;
     while (running == 1) {
         long sock = socket(2, 1, 0);
@@ -1443,6 +1445,7 @@ runDaemon() -> int {
                     offset = offset + message.size;
                 }
             }
+            seen = applyStoredLevels(seen);
         }
         print("a connection dropped; reconnecting in 5s");
         CloseHandle(pipe);
@@ -1692,6 +1695,34 @@ autostart() -> int {
     return 1;
 }
 
+// Puts back the level the deck remembers for any session that has just appeared, which is what
+// recovers an application whose update made Windows forget. `seen` holds the processes present on the
+// previous pass; the result replaces it.
+applyStoredLevels(List<long> seen) -> List<long> {
+    let current = new List<long>();
+    let sessions = mixer.sessions();
+    for (Session session in sessions) {
+        current.push(session.pid);
+    }
+    for (Session session in sessions) {
+        if (seen.contains(session.pid)) {
+            continue;
+        }
+        long? wanted = volume.storedLevel(session.name);
+        if (wanted == null) {
+            continue;
+        }
+        int percent = wanted as int;
+        if (session.percent == percent) {
+            continue;
+        }
+        int changed = mixer.setVolume(session.name, percent);
+        log("volume: {session.name} appeared at {session.percent}%, put back to {percent}%"
+            + " ({changed} session(s))");
+    }
+    return current;
+}
+
 // Lists every audio session, so a mapping can be written against the names Windows really reports.
 mixList() -> int {
     let found = mixer.sessions();
@@ -1723,7 +1754,8 @@ mixSet() -> int {
         print("could not read the audio sessions");
         return 1;
     }
-    print("{changed} session(s) matching '{args[1]}' set to {percent}%");
+    volume.rememberLevel(args[1], percent as int);
+    print("{changed} session(s) matching '{args[1]}' set to {percent}%, and the level is remembered");
     return 0;
 }
 
