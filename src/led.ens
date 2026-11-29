@@ -19,6 +19,13 @@ export controlMessage(int channel, int controller, int percent) -> uint {
     return midi.controlChange(channel, controller, scaled as int);
 }
 
+// The message that names a palette entry for one element's LED. The profile holds the palette and the
+// colour stops behind it; the host only names an index, which keeps colour out of the MIDI channel's
+// limited range.
+export paletteMessage(int channel, int element, int index) -> uint {
+    return midi.controlChange(channel, 48 + element, index);
+}
+
 // The LEDs of one deck: which controller each element's LED answers on, and the level each was last
 // set to, so that turning everything off can be undone. This is the "blank it now, put it back
 // later" behaviour, without having to move a control to make an LED light again.

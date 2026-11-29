@@ -10,6 +10,13 @@ test "a percentage becomes a control change value" {
     try testing.assertEqual(led.controlMessage(15, 32, 100), 0x7F20BF as uint);
 }
 
+test "a palette index becomes a control change on its own controller" {
+    // 48 is the first palette controller, and the index is the value byte.
+    try testing.assertEqual(led.paletteMessage(0, 0, 1), 0x0130B0 as uint);
+    try testing.assertEqual(led.paletteMessage(0, 3, 2), 0x0233B0 as uint);
+    try testing.assertEqual(led.paletteMessage(15, 7, 0), 0x0037BF as uint);
+}
+
 test "a percentage outside the range is clamped" {
     try testing.assertEqual(led.controlMessage(0, 32, -20), 0x0020B0 as uint);
     try testing.assertEqual(led.controlMessage(0, 32, 250), 0x7F20B0 as uint);

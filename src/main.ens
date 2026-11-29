@@ -1551,6 +1551,35 @@ ledSet() -> int {
     return 0;
 }
 
+// Picks one of the profile's palette entries for an element's LED.
+ledColor() -> int {
+    let settings = config.loadOrCreate();
+    let args = environment.arguments();
+    if (args.length < 3) {
+        print("usage: led-color <element> <index>");
+        return 1;
+    }
+    long? elementValue = parse.parseLong(args[1]);
+    long? indexValue = parse.parseLong(args[2]);
+    if (elementValue == null || indexValue == null) {
+        print("usage: led-color <element> <index>");
+        return 1;
+    }
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    uint message = led.paletteMessage(settings.deviceChannel(), elementValue as int,
+        indexValue as int);
+    uint sent = midiOutShortMsg(handle, message);
+    print("element {elementValue} -> palette {indexValue} (midiOutShortMsg = {sent})");
+    Sleep(300);
+    midiOutClose(handle);
+    return 0;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -1580,6 +1609,7 @@ main() -> int {
         "led-demo" -> ledDemo(),
         "led-scan" -> ledScan(),
         "led-set" -> ledSet(),
+        "led-color" -> ledColor(),
         default -> {
             showConfigPath();
             probeMidi();
