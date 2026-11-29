@@ -2,12 +2,15 @@
 import @std.environment;
 import StringBuilder from @std.text.stringbuilder;
 import Atomic from @std.tasks;
+import List from @std.collections.list;
 import config;
 import mqtt;
 import ha;
 import discord;
 import Opcode from discord;
 import Message from discord;
+import http;
+import HttpError from http;
 import JsonObject from @std.json;
 import JsonBool from @std.json;
 import Frame from mqtt;
@@ -64,6 +67,7 @@ external from ws2_32 {
                       long remoteLength, long remoteAddress, long timeout, long reserved) -> int;
     send(long sock, byte[] buffer, int length, int flags) -> int;
     recv(long sock, byte[] buffer, int length, int flags) -> int;
+    setsockopt(long sock, int level, int option, byte[] value, int length) -> int;
     closesocket(long sock) -> int;
     WSACleanup() -> int;
 }
@@ -457,24 +461,12 @@ discordProbe() -> int {
     string shown = placeholder ? "(none in config, so a placeholder)" : clientId;
     print("client id: {shown}");
 
-    int found = -1;
-    for (int i = 0; i < 10; i++) {
-        string candidate = "\\\\.\\pipe\\discord-ipc-{i}";
-        SetLastError(0);
-        HANDLE probe = CreateFileA(candidate, 0xC0000000L as uint, 0, null, 3, 0, null);
-        if (GetLastError() == 0) {
-            CloseHandle(probe);
-            found = i;
-            break;
-        }
-    }
-    if (found < 0) {
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
         print("Discord is not running: none of \\\\.\\pipe\\discord-ipc-0..9 opens");
         return 1;
     }
-    string path = "\\\\.\\pipe\\discord-ipc-{found}";
-    HANDLE pipe = CreateFileA(path, 0xC0000000L as uint, 0, null, 3, 0, null);
-    print("opened {path}");
+    HANDLE pipe = opened;
 
     byte[] request = discord.handshake(clientId);
     string? hello = discordRoundTrip(pipe, request, 200);
@@ -522,6 +514,257 @@ discordProbe() -> int {
     return 0;
 }
 
+// Every complete packet in the first `length` bytes of `data`, in order. One buffer can hold more
+// than one when the broker answers a subscribe with a SUBACK and a retained message back to back.
+framesIn(byte[] data, long length) -> List<Frame> {
+    let found = new List<Frame>();
+    long offset = 0;
+    while (offset + 2 <= length) {
+        Frame? frame = mqtt.readFrameAt(data, offset, length);
+        if (frame == null) {
+            break;
+        }
+        found.push(frame);
+        offset = offset + frame.size;
+    }
+    return found;
+}
+
+// Opens Discord's IPC pipe, trying discord-ipc-0 through 9. Null when Discord is not running.
+openDiscordPipe() -> HANDLE? {
+    for (int i = 0; i < 10; i++) {
+        string candidate = "\\\\.\\pipe\\discord-ipc-{i}";
+        SetLastError(0);
+        HANDLE opened = CreateFileA(candidate, 0xC0000000L as uint, 0, null, 3, 0, null);
+        if (GetLastError() == 0) {
+            print("opened {candidate}");
+            return opened;
+        }
+    }
+    return null;
+}
+
+// Publishes every discovery payload to the broker named in the configuration, then reads one back,
+// so the whole path is proved: our bytes, the broker, and the topic Home Assistant watches.
+haPublish() -> int {
+    let settings = config.loadOrCreate();
+    string host = settings.mqttHost();
+    if (host.isEmpty()) {
+        print("no mqtt.host in the configuration");
+        return 1;
+    }
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long sock = socket(2, 1, 0);
+    string service = settings.mqttPort().toString();
+    int connected = WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0);
+    print("connecting to {host}:{service} = {connected} (nonzero is success)");
+    if (connected == 0) {
+        print("could not reach the broker, err={WSAGetLastError()}");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    // A two second receive timeout, so a reply that never comes ends instead of hanging.
+    byte[] timeout = new byte[4];
+    timeout[0] = 0xD0;
+    timeout[1] = 0x07;
+    setsockopt(sock, 0xFFFF, 0x1006, timeout, 4);
+
+    let incoming = new byte[8192];
+    int failures = 0;
+
+    byte[] hello = mqtt.connect(settings.mqttClientId(), settings.mqttUsername(),
+        settings.mqttPassword(), settings.mqttKeepAliveSeconds() as long);
+    send(sock, hello, hello.length as int, 0);
+    long first = recv(sock, incoming, 8192, 0) as long;
+    Frame? connack = mqtt.readFrame(incoming, first);
+    if (connack == null || !mqtt.isKind(connack, PacketKind.ConnAck)) {
+        print("FAIL: no CONNACK came back");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    ConnectResult result = mqtt.connectResult(connack);
+    if (result != ConnectResult.Accepted) {
+        print("FAIL: the broker refused the connection, code {(result as int)}");
+        print("  (4 is a bad username or password, 5 is not authorised)");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    print("ok: connected, and the broker accepted the credentials");
+
+    string prefix = settings.mqttDiscoveryPrefix();
+    string base = settings.mqttBaseTopic();
+    string node = "ef44";
+    JsonObject device = ha.deviceBlock(settings.deviceName(), node);
+    int published = 0;
+
+    // Four faders and four encoders, each a number. An encoder is endless, so what is published is
+    // a running total the host keeps. The four encoder pushes are events, and a fifth number is the
+    // LED brightness.
+    for (int i = 1; i <= 4; i++) {
+        string id = "fader{i}";
+        string topic = ha.discoveryTopic(prefix, "number", node, id);
+        byte[] packet = mqtt.publishText(topic, ha.numberConfig("Fader {i}", "ef44_" + id, base,
+            id, 0, 127, 1, "slider", device), true);
+        send(sock, packet, packet.length as int, 0);
+        published = published + 1;
+    }
+    for (int i = 1; i <= 4; i++) {
+        string id = "encoder{i}";
+        string topic = ha.discoveryTopic(prefix, "number", node, id);
+        byte[] packet = mqtt.publishText(topic, ha.numberConfig("Encoder {i}", "ef44_" + id, base,
+            id, 0, 127, 1, "box", device), true);
+        send(sock, packet, packet.length as int, 0);
+        published = published + 1;
+    }
+    for (int i = 1; i <= 4; i++) {
+        string id = "button{i}";
+        string topic = ha.discoveryTopic(prefix, "event", node, id);
+        byte[] packet = mqtt.publishText(topic, ha.eventConfig("Button {i}", "ef44_" + id, base,
+            id, ["press", "release"], device), true);
+        send(sock, packet, packet.length as int, 0);
+        published = published + 1;
+    }
+    string brightnessTopic = ha.discoveryTopic(prefix, "number", node, "brightness");
+    byte[] brightnessPacket = mqtt.publishText(brightnessTopic, ha.numberConfig("LED brightness",
+        "ef44_brightness", base, "brightness", 0, 100, 1, "slider", device), true);
+    send(sock, brightnessPacket, brightnessPacket.length as int, 0);
+    published = published + 1;
+    print("published {published} retained discovery payloads");
+
+    byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
+    send(sock, online, online.length as int, 0);
+    print("published 'online' on {ha.availabilityTopic(base)}");
+
+    // Now read one back off the broker, which is the half that proves it was kept.
+    string want = ha.discoveryTopic(prefix, "number", node, "fader1");
+    byte[] sub = mqtt.subscribe(1, want);
+    send(sock, sub, sub.length as int, 0);
+    bool sawSubAck = false;
+    bool sawRetained = false;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        byte[] buffer = new byte[8192];
+        int got = recv(sock, buffer, 8192, 0);
+        if (got <= 0) {
+            break;
+        }
+        for (Frame frame in framesIn(buffer, got as long)) {
+            if (mqtt.isKind(frame, PacketKind.SubAck)) {
+                sawSubAck = true;
+            }
+            if (mqtt.isKind(frame, PacketKind.Publish) && mqtt.readString(frame.body, 0) == want) {
+                sawRetained = true;
+            }
+        }
+        if (sawSubAck && sawRetained) {
+            break;
+        }
+    }
+    if (!sawSubAck) {
+        failures = failures + 1;
+        print("FAIL: no SUBACK");
+    }
+    if (!sawRetained) {
+        failures = failures + 1;
+        print("FAIL: the retained discovery payload did not come back");
+    }
+    if (sawSubAck && sawRetained) {
+        print("ok: the retained payload came back, so Home Assistant will have read it");
+    }
+
+    byte[] goodbye = mqtt.disconnect();
+    send(sock, goodbye, 2, 0);
+    closesocket(sock);
+    WSACleanup();
+    print("home assistant publish: {failures} failure(s)");
+    return failures;
+}
+
+// Asks Discord to authorise this application, which raises its consent dialog. Every command needs
+// this first: without it the RPC server answers code 4006.
+discordAuthorize() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    if (clientId.isEmpty()) {
+        print("no discord.clientId in the configuration");
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+
+    print("sending AUTHORIZE; Discord will show a consent dialog, so up to 30 seconds");
+    string? granted = discordRoundTrip(pipe, discord.authorize(clientId, "auth-1"), 600);
+    if (granted == null) {
+        print("AUTHORIZE got no reply within 30 seconds");
+        CloseHandle(pipe);
+        return 1;
+    }
+    print("AUTHORIZE -> command '{discord.commandOf(granted)}', event '{discord.eventOf(granted)}'");
+    print("payload: {granted}");
+
+    // Try the returned code as a token directly, which would make the documented HTTPS exchange
+    // unnecessary.
+    string grantedCode = discord.dataText(granted, "code") ?? "";
+    if (grantedCode.isEmpty()) {
+        print("no code came back, so there is nothing to exchange");
+        CloseHandle(pipe);
+        return 1;
+    }
+    print("trying the code as a token, before any HTTPS exchange");
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(grantedCode, "auth-2"), 100);
+    string shownAuthenticated = authenticated ?? "(no reply)";
+    print("AUTHENTICATE -> {shownAuthenticated}");
+    string? after = discordRoundTrip(pipe, discord.getVoiceSettings("get-2"), 100);
+    string shownAfter = after ?? "(no reply)";
+    print("GET_VOICE_SETTINGS -> {shownAfter}");
+
+    // With consent given, ask the server for the voice settings again.
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("get-1"), 100);
+    string shownCurrent = current ?? "(no reply)";
+    print("GET_VOICE_SETTINGS (unauthenticated) -> {shownCurrent}");
+    CloseHandle(pipe);
+    return 0;
+}
+
+// Proves HTTPS works from Ens by posting to Discord's token endpoint. A request the server rejects
+// still proves the transport, so a placeholder secret is enough to test the plumbing with.
+discordToken() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    bool placeholder = secret.isEmpty();
+    if (placeholder) {
+        secret = "placeholder-not-a-real-secret";
+    }
+    string howSecret = placeholder ? "a placeholder" : "the configured one";
+    print("posting to https://discord.com/api/oauth2/token with {howSecret}");
+
+    string body = http.field("client_id", clientId) + "&" + http.field("client_secret", secret)
+        + "&" + http.field("grant_type", "authorization_code") + "&" + http.field("code", "none");
+    string response = try http.postForm("discord.com", 443, "/api/oauth2/token", body);
+    print("response: {response}");
+    string reported = discord.tokenErrorOf(response);
+    if (!reported.isEmpty()) {
+        print("the server reported: {reported}");
+    }
+    return 0;
+} catch (HttpError problem) {
+    print("HTTPS failed: {problem.message}");
+    return 1;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -539,6 +782,9 @@ main() -> int {
         "mqtt-selftest" -> mqttSelfTest(),
         "mqtt-live" -> mqttLiveTest(),
         "discord" -> discordProbe(),
+        "discord-authorize" -> discordAuthorize(),
+        "ha-publish" -> haPublish(),
+        "discord-token" -> discordToken(),
         default -> {
             showConfigPath();
             probeMidi();

@@ -119,6 +119,18 @@ public final class Config {
         return this.stringAt("discord", "clientId", "");
     }
 
+    // The application's client secret, used only for the one-off token exchange. An empty value
+    // means the RPC commands cannot be authenticated and will answer 4006.
+    public discordClientSecret() -> string {
+        return this.stringAt("discord", "clientSecret", "");
+    }
+
+    // A cached access token, so the consent and the HTTPS exchange happen once rather than at every
+    // start. Empty means none is held yet.
+    public discordAccessToken() -> string {
+        return this.stringAt("discord", "accessToken", "");
+    }
+
     // How long to wait before re-opening the pipe after it drops.
     public discordReconnectMillis() -> int {
         return this.intAt("discord", "reconnectMillis", 2000);
@@ -207,6 +219,8 @@ public final class Config {
         JsonObject discord = new JsonObject();
         discord.set("enabled", new JsonBool(true));
         discord.set("clientId", new JsonString(""));
+        discord.set("clientSecret", new JsonString(""));
+        discord.set("accessToken", new JsonString(""));
         discord.set("reconnectMillis", JsonNumber.of(2000));
         document.set("discord", discord);
 

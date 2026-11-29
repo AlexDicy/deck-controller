@@ -4,11 +4,14 @@
 // endian bytes of payload length, then the JSON payload. Nothing here opens the pipe, so the
 // framing can be tested on its own.
 import Json from @std.json;
+import JsonArray from @std.json;
 import JsonError from @std.json;
 import JsonNumber from @std.json;
 import JsonObject from @std.json;
 import JsonString from @std.json;
 import List from @std.collections.list;
+import http;
+import HttpError from http;
 
 // The frame opcodes.
 export enum Opcode {
@@ -81,6 +84,48 @@ export getVoiceSettings(string nonce) -> byte[] {
     return command("GET_VOICE_SETTINGS", new JsonObject(), nonce);
 }
 
+// AUTHORIZE, which asks the user to consent to the application. The reply carries a code that the
+// documentation says must be exchanged at Discord's token endpoint before any command is accepted.
+export authorize(string clientId, string nonce) -> byte[] {
+    JsonObject args = new JsonObject();
+    args.set("client_id", new JsonString(clientId));
+    JsonArray scopes = new JsonArray();
+    scopes.push(new JsonString("rpc"));
+    scopes.push(new JsonString("identify"));
+    args.set("scopes", scopes);
+    return command("AUTHORIZE", args, nonce);
+}
+
+// AUTHENTICATE, which presents an access token obtained from AUTHORIZE.
+export authenticate(string accessToken, string nonce) -> byte[] {
+    JsonObject args = new JsonObject();
+    args.set("access_token", new JsonString(accessToken));
+    return command("AUTHENTICATE", args, nonce);
+}
+
+// Exchanges an authorization code for an access token. This HTTPS step is required: the code
+// AUTHORIZE returns is not itself a token, and the RPC server rejects it with 4009. What comes back
+// goes to AUTHENTICATE, and can then be cached so consent and this exchange happen only once.
+export exchangeCode(string clientId, string clientSecret, string code) -> string throws HttpError {
+    string body = http.field("client_id", clientId) + "&" + http.field("client_secret", clientSecret)
+        + "&" + http.field("grant_type", "authorization_code") + "&" + http.field("code", code);
+    return try http.postForm("discord.com", 443, "/api/oauth2/token", body);
+}
+
+// The access token a token response carries, or null when it carries none.
+export accessTokenOf(string response) -> string? {
+    return (try Json.parse(response)).asObject()?.get("access_token")?.asString();
+} catch (JsonError unreadable) {
+    return null;
+}
+
+// The error a token response reports, or an empty string when it reports none.
+export tokenErrorOf(string response) -> string {
+    return (try Json.parse(response)).asObject()?.get("error")?.asString() ?? "";
+} catch (JsonError unreadable) {
+    return "";
+}
+
 // One frame as it arrived, and how many bytes it takes up.
 export struct Message {
     export const Opcode? opcode;
@@ -122,6 +167,13 @@ export commandOf(string payload) -> string {
 // The event a payload names, or an empty string when it names none.
 export eventOf(string payload) -> string {
     return field(payload, "evt");
+}
+
+// A string under the payload's `data`, or null when it is absent. AUTHORIZE puts its code there.
+export dataText(string payload, string name) -> string? {
+    return (try Json.parse(payload)).asObject()?.get("data")?.asObject()?.get(name)?.asString();
+} catch (JsonError unreadable) {
+    return null;
 }
 
 // A boolean under the payload's `data`, or `fallback` when it is absent. Mute and deafen live there.

@@ -172,20 +172,26 @@ export struct Frame {
 // a whole packet. A kind byte outside the protocol's set gives a null `kind` and is not an error
 // here; the caller decides.
 export readFrame(byte[] data, long length) -> Frame? {
-    if (length < 2) {
+    return readFrameAt(data, 0, length);
+}
+
+// The same, for the packet starting at `offset`, which is how a buffer holding more than one packet
+// is walked.
+export readFrameAt(byte[] data, long offset, long length) -> Frame? {
+    if (length - offset < 2) {
         return null;
     }
-    VariableInteger remaining = decodeLength(data, 1);
+    VariableInteger remaining = decodeLength(data, offset + 1);
     long headerBytes = 1 + remaining.size;
     long total = headerBytes + remaining.value;
-    if (total > length) {
+    if (offset + total > length) {
         return null;
     }
     byte[] body = new byte[remaining.value];
     for (long i = 0; i < remaining.value; i++) {
-        body[i] = data[headerBytes + i];
+        body[i] = data[offset + headerBytes + i];
     }
-    byte first = data[0];
+    byte first = data[offset];
     return {
         kind: (((first >> 4) & 0x0F) as int) as? PacketKind,
         flags: (first & 0x0F) as int,

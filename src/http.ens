@@ -1,0 +1,121 @@
+// HTTPS through WinINet. Its ANSI entry points take exactly the UTF-8 buffers this language hands a
+// string argument, so nothing here builds a wide string by hand. Only what an OAuth token exchange
+// needs is here.
+//
+// Optional pointer parameters are declared as `long` and passed 0 for null, which is the same
+// technique the MIDI header uses for a pointer the language cannot otherwise spell.
+import List from @std.collections.list;
+import StringBuilder from @std.text.stringbuilder;
+
+// What every call in this module throws when it cannot finish.
+export class HttpError extends Error {
+    export constructor(string message) {
+        super(message);
+    }
+}
+
+external type HINTERNET;
+
+external from wininet {
+    InternetOpenA(string agent, uint accessType, long proxy, long bypass, uint flags) -> HINTERNET?;
+    InternetConnectA(HINTERNET? session, string server, ushort port, long user, long password,
+                     uint service, uint flags, ulong context) -> HINTERNET?;
+    HttpOpenRequestA(HINTERNET? connection, string verb, string object, long version,
+                     long referrer, long acceptTypes, uint flags, ulong context) -> HINTERNET?;
+    HttpSendRequestA(HINTERNET? request, string headers, int headersLength, byte[] body,
+                     uint bodyLength) -> int;
+    InternetReadFile(HINTERNET? request, byte[] buffer, uint toRead, out uint read) -> int;
+    InternetCloseHandle(HINTERNET? handle) -> int;
+}
+
+// The request flags an HTTPS POST needs: secure, and no cache write.
+httpsFlags() -> uint {
+    return 0x04800000;
+}
+
+// The flags that pick the system's own proxy settings.
+preconfig() -> uint {
+    return 0;
+}
+
+// INTERNET_SERVICE_HTTP.
+httpService() -> uint {
+    return 3;
+}
+
+// A form value with everything outside the unreserved set escaped, which is what a client secret or
+// an authorization code has to survive.
+export urlEncode(string text) -> string {
+    byte[] raw = text.toBytes().toArray();
+    let out = new StringBuilder();
+    for (byte value in raw) {
+        bool unreserved = (value >= 65 && value <= 90) || (value >= 97 && value <= 122)
+            || (value >= 48 && value <= 57) || value == 45 || value == 95 || value == 46
+            || value == 126;
+        if (unreserved) {
+            out.append(value as char);
+        } else {
+            out.append('%');
+            out.append(hexDigit((value >> 4) & 0x0F));
+            out.append(hexDigit(value & 0x0F));
+        }
+    }
+    return out.toString();
+}
+
+hexDigit(byte value) -> string {
+    return "0123456789ABCDEF".substring(value as long, (value as long) + 1);
+}
+
+// One form field, escaped, as `name=value`.
+export field(string name, string value) -> string {
+    return name + "=" + urlEncode(value);
+}
+
+// A POST of an application/x-www-form-urlencoded body over HTTPS, returning the response body as
+// text. `path` is the part after the host, such as "/api/oauth2/token".
+export postForm(string host, ushort port, string path, string body) -> string throws HttpError {
+    HINTERNET? session = InternetOpenA("deck-controller", preconfig(), 0, 0, 0);
+    if (session == null) {
+        throw new HttpError("could not open an internet session");
+    }
+    HINTERNET? connection = InternetConnectA(session, host, port, 0, 0, httpService(), 0, 0);
+    if (connection == null) {
+        InternetCloseHandle(session);
+        throw new HttpError("could not connect to {host}:{port}");
+    }
+    HINTERNET? request = HttpOpenRequestA(connection, "POST", path, 0, 0, 0, httpsFlags(), 0);
+    if (request == null) {
+        InternetCloseHandle(connection);
+        InternetCloseHandle(session);
+        throw new HttpError("could not open a request for {path}");
+    }
+
+    string headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+    byte[] payload = body.toBytes().toArray();
+    int sent = HttpSendRequestA(request, headers, -1, payload, payload.length as uint);
+    if (sent == 0) {
+        InternetCloseHandle(request);
+        InternetCloseHandle(connection);
+        InternetCloseHandle(session);
+        throw new HttpError("could not send the request to {host}{path}");
+    }
+
+    let collected = new List<byte>();
+    byte[] chunk = new byte[4096];
+    for (long round = 0; round < 64; round++) {
+        uint read = 0;
+        int ok = InternetReadFile(request, chunk, 4096, out read);
+        if (ok == 0 || read == 0) {
+            break;
+        }
+        for (long i = 0; i < (read as long); i++) {
+            collected.push(chunk[i]);
+        }
+    }
+
+    InternetCloseHandle(request);
+    InternetCloseHandle(connection);
+    InternetCloseHandle(session);
+    return string.fromBytesLossy(collected.toArray());
+}
