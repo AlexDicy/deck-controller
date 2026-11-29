@@ -7,6 +7,7 @@ import config;
 import midi;
 import led;
 import LedDeck from led;
+import Rgb from led;
 import mqtt;
 import ha;
 import @std.text.parse;
@@ -1531,34 +1532,37 @@ ledScan() -> int {
 // What the profile's `midi rx` event needs, in the form that worked. The rx event supplies `event`
 // as [channel, command, param1, param2], and the body is used directly — no function wrapper.
 //
+//   dc_rgb = dc_rgb or {}
 //   local cmd, p1, p2 = event[2], event[3], event[4]
-//   if cmd == 176 and p1 >= 48 and p1 <= 55 then
-//     local palette = { {0,183,255}, {255,0,0}, {255,140,0}, {0,0,0} }
-//     local c = palette[p2 + 1]
-//     local e = p1 - 48
-//     led_color(e, 2, c[1], c[2], c[3])
+//   if cmd == 176 and p1 >= 60 and p1 <= 83 then
+//     local n = p1 - 60
+//     local e = math.floor(n / 3)
+//     local part = (n % 3) + 1
+//     dc_rgb[e] = dc_rgb[e] or {0, 0, 0}
+//     dc_rgb[e][part] = math.min(255, p2 * 2)
+//     led_color(e, 2, dc_rgb[e][1], dc_rgb[e][2], dc_rgb[e][3])
 //     led_value(e, 2, 100)
 //   end
 
-// The palette index for the encoder that reports Discord's state. The profile holds the colours:
-// 0 live, 1 muted, 2 deafened, 3 off.
-paletteIndexFor(bool muted, bool deafened) -> int {
+// The colour that reports Discord's state. Deafened outranks muted, because deafening also mutes.
+discordColour(bool muted, bool deafened) -> Rgb {
     if (deafened) {
-        return 2;
+        return led.deafenedColour();
     }
     if (muted) {
-        return 1;
+        return led.mutedColour();
     }
-    return 0;
+    return led.liveColour();
 }
 
-// Repaints the state encoder. The profile sets its own intensity when it applies a colour, so the
-// level Home Assistant asked for is sent again straight afterwards.
+// Paints the state encoder. The profile sets its own intensity when it applies a colour, so the level
+// Home Assistant asked for follows straight after.
 showDiscordState(HMIDIOUT? handle, int channel, bool muted, bool deafened, int brightness) {
     if (handle == null) {
         return;
     }
-    sendAll(handle, [led.paletteMessage(channel, 0, paletteIndexFor(muted, deafened))]);
+    Rgb colour = discordColour(muted, deafened);
+    sendAll(handle, led.rgbMessages(channel, 0, colour.red, colour.green, colour.blue));
     sendAll(handle, [led.controlMessage(channel, 32, brightness)]);
 }
 
@@ -1587,35 +1591,6 @@ ledSet() -> int {
     uint message = led.controlMessage(settings.deviceChannel(), controller, percent);
     uint sent = midiOutShortMsg(handle, message);
     print("controller {controller} -> {percent}% (midiOutShortMsg = {sent})");
-    Sleep(300);
-    midiOutClose(handle);
-    return 0;
-}
-
-// Picks one of the profile's palette entries for an element's LED.
-ledColor() -> int {
-    let settings = config.loadOrCreate();
-    let args = environment.arguments();
-    if (args.length < 3) {
-        print("usage: led-color <element> <index>");
-        return 1;
-    }
-    long? elementValue = parse.parseLong(args[1]);
-    long? indexValue = parse.parseLong(args[2]);
-    if (elementValue == null || indexValue == null) {
-        print("usage: led-color <element> <index>");
-        return 1;
-    }
-    HMIDIOUT? handle = null;
-    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
-    if (opened != 0 || handle == null) {
-        print("could not open the EF44 output, result {opened}");
-        return 1;
-    }
-    uint message = led.paletteMessage(settings.deviceChannel(), elementValue as int,
-        indexValue as int);
-    uint sent = midiOutShortMsg(handle, message);
-    print("element {elementValue} -> palette {indexValue} (midiOutShortMsg = {sent})");
     Sleep(300);
     midiOutClose(handle);
     return 0;
@@ -1684,7 +1659,6 @@ main() -> int {
         "led-demo" -> ledDemo(),
         "led-scan" -> ledScan(),
         "led-set" -> ledSet(),
-        "led-color" -> ledColor(),
         "led-rgb" -> ledRgb(),
         default -> {
             showConfigPath();

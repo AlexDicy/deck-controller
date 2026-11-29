@@ -30,11 +30,24 @@ export rgbMessages(int channel, int element, int red, int green, int blue) -> ui
     return messages.toArray();
 }
 
-// The message that names a palette entry for one element's LED. The profile holds the palette and the
-// colour stops behind it; the host only names an index, which keeps colour out of the MIDI channel's
-// limited range.
-export paletteMessage(int channel, int element, int index) -> uint {
-    return midi.controlChange(channel, 48 + element, index);
+// An RGB colour, 0..255 per channel.
+export struct Rgb {
+    export const int red;
+    export const int green;
+    export const int blue;
+}
+
+// The colour a live deck shows, and the two that report Discord's state.
+export liveColour() -> Rgb {
+    return {red: 0, green: 183, blue: 255};
+}
+
+export mutedColour() -> Rgb {
+    return {red: 255, green: 0, blue: 0};
+}
+
+export deafenedColour() -> Rgb {
+    return {red: 255, green: 140, blue: 0};
 }
 
 // The LEDs of one deck: which controller each element's LED answers on, and the level each was last
