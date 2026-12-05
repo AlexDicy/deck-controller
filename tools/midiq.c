@@ -34,3 +34,15 @@ long long midiq_pop(void) {
     tail = at + 1;
     return (long long)message;
 }
+
+// A flag the tray thread raises to ask the daemon to stop. Like the queue above, it is here because
+// Ens has no mutable globals for a window procedure that captures nothing to write to.
+static volatile LONG quitFlag = 0;
+
+void midiq_request_quit(void) {
+    InterlockedExchange(&quitFlag, 1);
+}
+
+long long midiq_quit_requested(void) {
+    return (long long)quitFlag;
+}

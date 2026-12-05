@@ -1,0 +1,34 @@
+import @std.testing;
+import tray;
+
+test "the icon data has the size Windows expects and names its window" {
+    byte[] data = tray.notifyData(0x1234, 0x5678, true);
+    try testing.assertEqual(data.length, tray.notifyDataSize());
+    try testing.assertEqual(data[0] as int, 16);
+    try testing.assertEqual(data[1] as int, 2);
+    try testing.assertEqual(data[8] as int, 0x34);
+    try testing.assertEqual(data[9] as int, 0x12);
+    try testing.assertEqual(data[32] as int, 0x78);
+    try testing.assertEqual(data[33] as int, 0x56);
+}
+
+test "the tip is written when the icon is added and left out when it is removed" {
+    byte[] added = tray.notifyData(1, 2, true);
+    try testing.assertEqual(added[40] as int, 'D' as int);
+    try testing.assertEqual(added[40 + 14] as int, 'r' as int);
+    try testing.assertEqual(added[40 + 15] as int, 0);
+    byte[] removed = tray.notifyData(1, 2, false);
+    try testing.assertEqual(removed[20] as int, 0);
+    try testing.assertEqual(removed[40] as int, 0);
+}
+
+test "the icon is a disc: opaque in the middle, clear in the corners, white at the notch" {
+    byte[] pixels = tray.iconPixels();
+    try testing.assertEqual(pixels.length, 4096);
+    int middle = (16 * 32 + 16) * 4;
+    try testing.assertEqual(pixels[middle + 3] as int, 255);
+    try testing.assertEqual(pixels[middle + 2] as int, 76);
+    try testing.assertEqual(pixels[3] as int, 0);
+    int notch = (8 * 32 + 16) * 4;
+    try testing.assertEqual(pixels[notch + 2] as int, 255);
+}

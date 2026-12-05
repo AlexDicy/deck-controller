@@ -1,0 +1,296 @@
+// The notification-area icon: a hidden window that owns it, and the message loop that serves it.
+//
+// The window procedure is a plain function C calls, so it captures nothing and cannot reach the
+// daemon. Clicks on the icon and the menu are therefore posted back to this thread's own queue as
+// messages, which `run` takes off and hands to the function it was given. Asking the daemon to stop
+// goes through a flag in the native helper, which the daemon's loop reads once per turn.
+//
+// Handles are plain numbers here, so a null never has to cross as a pointer.
+
+external struct WindowClass {
+    uint size = 0;
+    uint style = 0;
+    external (long, uint, long, long) -> long proc;
+    int classExtra = 0;
+    int windowExtra = 0;
+    long instance = 0;
+    long icon = 0;
+    long cursor = 0;
+    long background = 0;
+    long menu = 0;
+    string className = "";
+    long smallIcon = 0;
+}
+
+external struct Message {
+    long window = 0;
+    uint message = 0;
+    long wparam = 0;
+    long lparam = 0;
+    uint time = 0;
+    int pointX = 0;
+    int pointY = 0;
+    uint privateData = 0;
+}
+
+external struct Point {
+    int x = 0;
+    int y = 0;
+}
+
+external from user32 {
+    RegisterClassExA(WindowClass wc) -> uint;
+    CreateWindowExA(uint exStyle, string className, string text, uint style, int x, int y, int w, int h,
+                    long parent, long menu, long instance, long param) -> long;
+    DefWindowProcA(long window, uint message, long wparam, long lparam) -> long;
+    DestroyWindow(long window) -> int;
+    PostMessageA(long window, uint message, long wparam, long lparam) -> int;
+    PostQuitMessage(int code);
+    GetMessageA(out Message msg, long window, uint min, uint max) -> int;
+    TranslateMessage(Message msg) -> int;
+    DispatchMessageA(Message msg) -> long;
+    SetWindowLongPtrA(long window, int index, long value) -> long;
+    GetWindowLongPtrA(long window, int index) -> long;
+    RegisterWindowMessageA(string name) -> uint;
+    FindWindowA(string className, long title) -> long;
+    CreatePopupMenu() -> long;
+    AppendMenuA(long menu, uint flags, long id, string text) -> int;
+    TrackPopupMenu(long menu, uint flags, int x, int y, int reserved, long window, long area) -> int;
+    DestroyMenu(long menu) -> int;
+    GetCursorPos(out Point point) -> int;
+    SetForegroundWindow(long window) -> int;
+    CreateIcon(long instance, int width, int height, byte planes, byte bitsPerPixel, byte[] andBits,
+               byte[] xorBits) -> long;
+    DestroyIcon(long icon) -> int;
+}
+
+external from shell32 {
+    Shell_NotifyIconA(uint message, byte[] data) -> int;
+}
+
+external from libc {
+    GetModuleHandleA(long name) -> long;
+}
+
+external from midiq {
+    midiq_request_quit();
+    midiq_quit_requested() -> long;
+}
+
+// What the menu and the icon ask for.
+export commandSettings() -> int {
+    return 1;
+}
+
+export commandLog() -> int {
+    return 2;
+}
+
+export commandQuit() -> int {
+    return 3;
+}
+
+// The message the icon sends its window, and the one this thread posts itself for a chosen command.
+iconMessage() -> uint {
+    return 0x8001;
+}
+
+commandMessage() -> uint {
+    return 0x8002;
+}
+
+windowClassName() -> string {
+    return "DeckControllerTray";
+}
+
+export tooltip() -> string {
+    return "Deck Controller";
+}
+
+// Asks the daemon to stop, and the tray to go away.
+export requestQuit() {
+    midiq_request_quit();
+}
+
+// Whether the menu, or the end of the daemon, asked to stop.
+export quitRequested() -> bool {
+    return midiq_quit_requested() != 0;
+}
+
+// Closes the tray's window from any thread, if it exists yet. A tray that has not made its window
+// by now sees the flag `requestQuit` raised when it does, and stops.
+export close() {
+    requestQuit();
+    long window = FindWindowA(windowClassName(), 0);
+    if (window != 0) {
+        PostMessageA(window, 0x0010, 0, 0);
+    }
+}
+
+// Writes `value` into `data` at `at`, least significant byte first, over `count` bytes.
+putNumber(byte[] data, int at, long value, int count) {
+    for (int i = 0; i < count; i++) {
+        data[at + i] = ((value >> ((8 * i) as long)) & 0xFF) as byte;
+    }
+}
+
+// The size of a NOTIFYICONDATAA on a 64-bit system.
+export notifyDataSize() -> int {
+    return 528;
+}
+
+// A NOTIFYICONDATAA for `window`, filled by hand because it holds fixed text buffers. The icon and
+// the tip are only written when `withIcon` is set, which is what adding needs and deleting does not.
+export notifyData(long window, long icon, bool withIcon) -> byte[] {
+    byte[] data = new byte[528];
+    putNumber(data, 0, 528, 4);
+    putNumber(data, 8, window, 8);
+    putNumber(data, 16, 1, 4);
+    if (withIcon) {
+        // NIF_MESSAGE, NIF_ICON and NIF_TIP.
+        putNumber(data, 20, 7, 4);
+        putNumber(data, 24, iconMessage() as long, 4);
+        putNumber(data, 32, icon, 8);
+        bytes text = tooltip().toBytes();
+        for (int i = 0; i < text.length && i < 127; i++) {
+            data[40 + i] = text[i];
+        }
+    }
+    return data;
+}
+
+// The icon's 32 by 32 pixels, blue disc with a white notch near the top like an encoder's marker,
+// as blue, green, red and alpha bytes. Each pixel takes four samples, so the edge is smooth.
+export iconPixels() -> byte[] {
+    byte[] pixels = new byte[4096];
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) {
+            int inDisc = 0;
+            int inNotch = 0;
+            for (int sampleY = 1; sampleY <= 3; sampleY += 2) {
+                for (int sampleX = 1; sampleX <= 3; sampleX += 2) {
+                    // Quarter-pixel units: the disc is centred on (64, 64) with radius 60, the notch
+                    // on (64, 32) with radius 12.
+                    int dx = x * 4 + sampleX - 64;
+                    int dy = y * 4 + sampleY - 64;
+                    if (dx * dx + dy * dy <= 3600) {
+                        inDisc++;
+                        int ny = y * 4 + sampleY - 32;
+                        if (dx * dx + ny * ny <= 144) {
+                            inNotch++;
+                        }
+                    }
+                }
+            }
+            int at = (y * 32 + x) * 4;
+            if (inDisc == 0) {
+                continue;
+            }
+            int plain = inDisc - inNotch;
+            // Blue is (255, 141, 76) in blue, green, red order; white is 255 throughout.
+            pixels[at] = 255 as byte;
+            pixels[at + 1] = ((plain * 141 + inNotch * 255) / inDisc) as byte;
+            pixels[at + 2] = ((plain * 76 + inNotch * 255) / inDisc) as byte;
+            pixels[at + 3] = (inDisc * 255 / 4) as byte;
+        }
+    }
+    return pixels;
+}
+
+makeIcon(long instance) -> long {
+    return CreateIcon(instance, 32, 32, 1 as byte, 32 as byte, new byte[128], iconPixels());
+}
+
+// Shows the menu at the cursor and posts what was chosen to this thread's queue.
+showMenu(long window) {
+    long menu = CreatePopupMenu();
+    AppendMenuA(menu, 0, commandSettings() as long, "Settings");
+    AppendMenuA(menu, 0, commandLog() as long, "Open log");
+    AppendMenuA(menu, 0x800, 0, "");
+    AppendMenuA(menu, 0, commandQuit() as long, "Quit");
+    Point where = {};
+    GetCursorPos(out where);
+    // The menu only closes when clicked elsewhere if its window is in front.
+    SetForegroundWindow(window);
+    // TPM_BOTTOMALIGN, TPM_RIGHTBUTTON and TPM_RETURNCMD: the choice comes back as the result.
+    int chosen = TrackPopupMenu(menu, 0x122, where.x, where.y, 0, window, 0);
+    DestroyMenu(menu);
+    if (chosen != 0) {
+        PostMessageA(window, commandMessage(), chosen as long, 0);
+    }
+}
+
+// The window procedure. 0x8001 is the icon speaking: a double click opens settings, a right click
+// the menu. 0x0010 is a close request and 0x0002 the window going away, which takes the icon with it.
+windowProcedure(long window, uint message, long wparam, long lparam) -> long {
+    if (message == iconMessage()) {
+        long mouse = lparam & 0xFFFF;
+        if (mouse == 0x0203) {
+            PostMessageA(window, commandMessage(), commandSettings() as long, 0);
+        } else if (mouse == 0x0205) {
+            showMenu(window);
+        }
+        return 0;
+    } else if (message == RegisterWindowMessageA("TaskbarCreated")) {
+        // Explorer restarted, and took the icon with it.
+        long icon = GetWindowLongPtrA(window, -21);
+        if (icon != 0) {
+            Shell_NotifyIconA(0, notifyData(window, icon, true));
+        }
+        return 0;
+    } else if (message == 0x0010) {
+        DestroyWindow(window);
+        return 0;
+    } else if (message == 0x0002) {
+        Shell_NotifyIconA(2, notifyData(window, 0, false));
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcA(window, message, wparam, lparam);
+}
+
+// Makes the icon and serves it until the window is closed. `handle` is called, on this thread, with
+// `commandSettings()` or `commandLog()`; choosing Quit raises the quit flag and closes the window
+// itself. Returns zero, or a number saying what could not be made.
+export run((shared (int) -> void) handle) -> int {
+    long instance = GetModuleHandleA(0);
+    WindowClass cls = {size: WindowClass.byteSize, proc: windowProcedure, instance: instance,
+                       className: windowClassName()};
+    if (RegisterClassExA(cls) == 0) {
+        return 1;
+    }
+    // Never shown: it only owns the icon. A top-level window, not a message-only one, because only
+    // top-level windows are told that Explorer restarted.
+    long window = CreateWindowExA(0x80, windowClassName(), tooltip(), 0, 0, 0, 0, 0, 0, 0, instance, 0);
+    if (window == 0) {
+        return 2;
+    }
+    long icon = makeIcon(instance);
+    SetWindowLongPtrA(window, -21, icon);
+    if (Shell_NotifyIconA(0, notifyData(window, icon, true)) == 0) {
+        DestroyWindow(window);
+        DestroyIcon(icon);
+        return 3;
+    }
+    if (quitRequested()) {
+        // The daemon finished before this window existed.
+        DestroyWindow(window);
+    }
+    Message msg = {};
+    while (GetMessageA(out msg, 0, 0, 0) > 0) {
+        if (msg.message == commandMessage()) {
+            int command = msg.wparam as int;
+            if (command == commandQuit()) {
+                requestQuit();
+                DestroyWindow(window);
+            } else {
+                handle(command);
+            }
+        } else {
+            TranslateMessage(msg);
+            DispatchMessageA(msg);
+        }
+    }
+    DestroyIcon(icon);
+    return 0;
+}

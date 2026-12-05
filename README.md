@@ -19,6 +19,7 @@ cli/src/main.ens     deckcontroller-cli.exe: configuration commands and probes (
 gui/src/main.ens     DeckController.exe: the daemon, no console window (what the logon task starts)
 core/src/bridge.ens       the daemon loop, and the commands that share its plumbing
 core/src/config.ens       credentials and connections: where the file lives, defaults, load and save
+core/src/tray.ens         the notification-area icon and its menu: Settings, Open log, Quit
 core/src/deck.ens         the panel: LED controllers, state colours, gesture mappings
 core/src/midi.ens         pure MIDI message helpers
 core/src/mqtt.ens         MQTT 3.1.1 packet codec (encoder + parser)
@@ -121,6 +122,14 @@ writes, and saves atomically. `deckcontroller-cli.exe settings` opens it.
 A running daemon watches `deck.json` and `config.json` every two seconds. A saved change to the deck file
 (mappings, colours, encoder modes) is applied at once; a change to the configuration reconnects MQTT and
 the EF44 with the new values, and reconnects Discord only if its client id or token changed.
+
+## Tray icon
+
+The daemon shows a "Deck Controller" icon in the notification area (Windows may keep it under the
+hidden icons). Double-clicking it opens the settings window. Its menu has **Settings**, **Open log**
+(`deck.log`) and **Quit**, which stops the daemon cleanly: the deck is disconnected, positions are
+saved and the icon is removed. The icon runs on a thread of its own, and Quit reaches the daemon
+through a flag in `tools/midiq.c`, so changing that file needs `tools/build-mixer.cmd` (or `build.cmd`).
 
 ## Probe mode
 

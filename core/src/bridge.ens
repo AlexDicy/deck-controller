@@ -4,6 +4,9 @@
 import @std.environment;
 import StringBuilder from @std.text.stringbuilder;
 import Atomic from @std.tasks;
+import TaskPriority from @std.tasks;
+import @std.tasks;
+import tray;
 import List from @std.collections.list;
 import config;
 import Config from config;
@@ -415,30 +418,73 @@ export openSettings() -> int {
     return 0;
 }
 
-// Runs the bridge until stopped. Three things can be missing at any moment and none of them stops the
-// others: the broker, Discord, and the deck. Each is looked for again on its own schedule, and the
-// loop turns over every few milliseconds so the deck's controls reach Home Assistant promptly. This
-// is what the logon task starts.
+// Opens the log in whatever the system opens .log files with. Zero when it was started.
+export openLog() -> int {
+    Path file = config.configDirectory().join("deck.log");
+    if (!file.exists()) {
+        return 1;
+    }
+    long started = ShellExecuteA(0, "open", file.toString(), 0, 0, 1);
+    if (started <= 32) {
+        log("could not open {file} (ShellExecute returned {started})");
+        return 1;
+    }
+    return 0;
+}
+
+// What the tray's menu asks for, other than quitting, which the tray does itself.
+handleTrayCommand(int command) {
+    if (command == tray.commandSettings()) {
+        openSettings();
+    } else if (command == tray.commandLog()) {
+        openLog();
+    }
+}
+
+// Sleeps up to `millis`, in short steps, and returns early once the tray asked to quit.
+pause(uint millis) {
+    for (uint waited = 0; waited < millis && !tray.quitRequested(); waited += 100) {
+        Sleep(100);
+    }
+}
+
+// Runs the bridge until stopped, with its icon in the notification area. This is what the logon task
+// starts. The tray is a thread of its own, because its message loop would otherwise stand between
+// the daemon and the deck; Quit in its menu raises a flag the daemon reads on every turn.
 export runDaemon() -> int {
     Config settings = config.loadOrCreate();
-    string host = settings.mqttHost();
-    string base = settings.mqttBaseTopic();
-    string prefix = settings.mqttDiscoveryPrefix();
-    string node = "ef44";
-    string token = settings.discordAccessToken();
-    string clientId = settings.discordClientId();
-    if (host.isEmpty() || token.isEmpty() || clientId.isEmpty()) {
+    if (settings.mqttHost().isEmpty() || settings.discordAccessToken().isEmpty()
+            || settings.discordClientId().isEmpty()) {
         log("the configuration needs mqtt.host, discord.clientId and discord.accessToken");
         return 1;
     }
     // One daemon at a time: two would fight over the EF44 and publish over each other. The mutex lives
-    // as long as the process does, so it needs no release.
+    // as long as the process does, so it needs no release. It is taken before the tray starts, so a
+    // second copy never shows a second icon.
     SetLastError(0);
     HANDLE? guard = CreateMutexA(null, 0, "Local\\DeckController");
     if (GetLastError() == 183) {
         log("another DeckController is already running, so this one is stopping");
         return 3;
     }
+    return tasks.scope((scope) -> {
+        scope.startDedicated(TaskPriority.Normal, () -> runTray());
+        int result = daemonLoop(settings);
+        tray.close();
+        return result;
+    });
+}
+
+// The loop itself. Three things can be missing at any moment and none of them stops the others: the
+// broker, Discord, and the deck. Each is looked for again on its own schedule, and the loop turns over
+// every few milliseconds so the deck's controls reach Home Assistant promptly.
+daemonLoop(Config settings) -> int {
+    string host = settings.mqttHost();
+    string base = settings.mqttBaseTopic();
+    string prefix = settings.mqttDiscoveryPrefix();
+    string node = "ef44";
+    string token = settings.discordAccessToken();
+    string clientId = settings.discordClientId();
     JsonObject device = ha.deviceBlock(settings.deviceName(), node);
     string muteTopic = ha.commandTopic(base, "mute");
     string deafTopic = ha.commandTopic(base, "deaf");
@@ -481,6 +527,9 @@ export runDaemon() -> int {
     HANDLE? pipe = null;
     int running = 1;
     while (running == 1) {
+        if (tray.quitRequested()) {
+            break;
+        }
         if (reloadConfig) {
             reloadConfig = false;
             settings = config.loadOrCreate();
@@ -516,7 +565,7 @@ export runDaemon() -> int {
         if (WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0) == 0) {
             log("mqtt: cannot reach {host}:{service}, retrying in 5s");
             closesocket(sock);
-            Sleep(5000);
+            pause(5000);
             continue;
         }
         // A short receive timeout is what makes the loop turn over quickly.
@@ -536,7 +585,7 @@ export runDaemon() -> int {
         if (connack == null || mqtt.connectResult(connack) != ConnectResult.Accepted) {
             log("mqtt: the broker refused, retrying in 5s");
             closesocket(sock);
-            Sleep(5000);
+            pause(5000);
             continue;
         }
         byte[] mutePacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "mute"),
@@ -606,6 +655,10 @@ export runDaemon() -> int {
         byte[] buffer = new byte[4096];
         bool alive = true;
         while (alive) {
+            if (tray.quitRequested()) {
+                alive = false;
+                break;
+            }
             now = GetTickCount64();
             bool changed = false;
             bool wasMuted = muted;
@@ -698,9 +751,12 @@ export runDaemon() -> int {
             // Whatever Home Assistant sent.
             int got = recv(sock, buffer, 4096, 0);
             if (got == 0) {
+                log("mqtt: recv returned 0");
                 alive = false;
             } else if (got < 0) {
-                if (WSAGetLastError() != 10060) {
+                int failure = WSAGetLastError();
+                if (failure != 10060 && failure != 0) {
+                    log("mqtt: recv failed with {failure}");
                     alive = false;
                 }
             } else {
@@ -996,7 +1052,8 @@ export runDaemon() -> int {
                 seen = applyStoredLevels(seen);
             }
         }
-        if (!reloadConfig) {
+        bool quitting = tray.quitRequested();
+        if (!reloadConfig && !quitting) {
             log("the broker connection dropped; reconnecting in 5s");
         }
         if (!reloadConfig) {
@@ -1007,10 +1064,11 @@ export runDaemon() -> int {
             pipe = null;
         }
         closesocket(sock);
-        if (!reloadConfig) {
-            Sleep(5000);
+        if (!reloadConfig && !quitting) {
+            pause(5000);
         }
     }
+    log("stopping: saving positions and disconnecting the deck");
     positions.save(places);
     ef44.disconnect();
     WSACleanup();
@@ -1586,4 +1644,11 @@ export ledRgb() -> int {
     Sleep(300);
     midiOutClose(handle);
     return 0;
+}
+
+// The tray thread's body. A tray that could not be made leaves the daemon running without an icon.
+runTray() -> int {
+    int result = tray.run((command) -> handleTrayCommand(command));
+    log("tray: stopped with {result}");
+    return result;
 }
