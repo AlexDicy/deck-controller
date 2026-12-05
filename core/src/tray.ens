@@ -71,11 +71,14 @@ external from shell32 {
 
 external from libc {
     GetModuleHandleA(long name) -> long;
+    Sleep(uint milliseconds);
 }
 
 external from midiq {
     midiq_request_quit();
     midiq_quit_requested() -> long;
+    midiq_mark_stopped();
+    midiq_is_stopped() -> long;
 }
 
 // What the menu and the icon ask for.
@@ -116,6 +119,19 @@ export requestQuit() {
 // Whether the menu, or the end of the daemon, asked to stop.
 export quitRequested() -> bool {
     return midiq_quit_requested() != 0;
+}
+
+// Tells the tray the daemon is done with the deck, which is what a shutting-down Windows waits for.
+export markStopped() {
+    midiq_mark_stopped();
+}
+
+// Asks the daemon to stop and waits, up to `millis`, for it to say it has.
+waitUntilStopped(uint millis) {
+    requestQuit();
+    for (uint waited = 0; waited < millis && midiq_is_stopped() == 0; waited += 20) {
+        Sleep(20);
+    }
 }
 
 // Closes the tray's window from any thread, if it exists yet. A tray that has not made its window
@@ -208,6 +224,16 @@ windowProcedure(long window, uint message, long wparam, long lparam) -> long {
         long icon = GetWindowLongPtrA(window, -21);
         if (icon != 0) {
             Shell_NotifyIconA(0, notifyData(window, icon, true));
+        }
+        return 0;
+    } else if (message == 0x0011) {
+        // WM_QUERYENDSESSION: agree, so the session can end.
+        return 1;
+    } else if (message == 0x0016) {
+        // WM_ENDSESSION: Windows kills the process once this returns, so the daemon gets a moment to
+        // switch the LEDs off first.
+        if (wparam != 0) {
+            waitUntilStopped(4000);
         }
         return 0;
     } else if (message == 0x0010) {

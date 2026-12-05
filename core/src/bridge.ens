@@ -1068,9 +1068,13 @@ daemonLoop(Config settings) -> int {
             pause(5000);
         }
     }
-    log("stopping: saving positions and disconnecting the deck");
+    log("stopping: saving positions, switching the LEDs off and disconnecting the deck");
     positions.save(places);
+    // Sent on its own, not through `ledsOn` or the saved levels, so the next start still restores
+    // what was saved and Home Assistant never hears that the LEDs were turned off.
+    ef44.send(leds.blank());
     ef44.disconnect();
+    tray.markStopped();
     WSACleanup();
     return 0;
 }

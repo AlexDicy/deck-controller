@@ -46,3 +46,16 @@ void midiq_request_quit(void) {
 long long midiq_quit_requested(void) {
     return (long long)quitFlag;
 }
+
+// A flag the daemon raises once it has switched the LEDs off and let go of the deck. The tray thread
+// waits on it when Windows is ending the session, because the process is killed as soon as the
+// window procedure returns.
+static volatile LONG stoppedFlag = 0;
+
+void midiq_mark_stopped(void) {
+    InterlockedExchange(&stoppedFlag, 1);
+}
+
+long long midiq_is_stopped(void) {
+    return (long long)stoppedFlag;
+}
