@@ -21,6 +21,19 @@ export deckFile() -> Path {
     return config.configDirectory().join("deck.json");
 }
 
+// The colours of the four faders, from the first to the fourth. The profile gives a fader no colour of
+// its own once the daemon drives the LEDs, so these are what each one shows.
+defaultFaderColour(int index) -> Rgb {
+    if (index == 0) {
+        return {red: 255, green: 0, blue: 30};
+    } else if (index == 1) {
+        return {red: 255, green: 119, blue: 0};
+    } else if (index == 2) {
+        return {red: 0, green: 255, blue: 17};
+    }
+    return {red: 119, green: 0, blue: 255};
+}
+
 // A three-number array, the shape an RGB triple takes in JSON.
 triple(int red, int green, int blue) -> JsonArray {
     JsonArray values = new JsonArray();
@@ -101,6 +114,23 @@ export final class Deck {
         return this.document.get("mappings")?.asArray() ?? new JsonArray();
     }
 
+    // The colour of fader `index`, 0 to 3, from `leds.faderColours` or the default when it is missing.
+    export faderColour(int index) -> Rgb {
+        Rgb fallback = defaultFaderColour(index);
+        JsonArray? listed = this.leds()?.get("faderColours")?.asArray();
+        if (listed == null || index >= listed.length()) {
+            return fallback;
+        }
+        JsonArray? values = listed.get(index).asArray();
+        if (values == null || values.length() < 3) {
+            return fallback;
+        }
+        long red = values.get(0).asLong() ?? (fallback.red as long);
+        long green = values.get(1).asLong() ?? (fallback.green as long);
+        long blue = values.get(2).asLong() ?? (fallback.blue as long);
+        return {red: red as int, green: green as int, blue: blue as int};
+    }
+
     colourAt(string name, Rgb fallback) -> Rgb {
         JsonArray? values = this.leds()?.get("colours")?.asObject()?.get(name)?.asArray();
         if (values == null || values.length() < 3) {
@@ -134,6 +164,13 @@ export final class Deck {
         colours.set("muted", triple(255, 0, 0));
         colours.set("deafened", triple(255, 140, 0));
         leds.set("colours", colours);
+
+        JsonArray faders = new JsonArray();
+        for (int index in [0, 1, 2, 3]) {
+            Rgb colour = defaultFaderColour(index);
+            faders.push(triple(colour.red, colour.green, colour.blue));
+        }
+        leds.set("faderColours", faders);
         document.set("leds", leds);
 
         JsonArray mappings = new JsonArray();

@@ -1,0 +1,20 @@
+import @std.testing;
+import deck;
+import Deck from deck;
+import JsonObject from @std.json;
+
+test "the faders default to the four colours of the panel" {
+    let layout = new Deck(Deck.defaultDocument());
+    try testing.assertEqual(layout.faderColour(0).red, 255);
+    try testing.assertEqual(layout.faderColour(0).blue, 30);
+    try testing.assertEqual(layout.faderColour(1).green, 119);
+    try testing.assertEqual(layout.faderColour(2).green, 255);
+    try testing.assertEqual(layout.faderColour(2).blue, 17);
+    try testing.assertEqual(layout.faderColour(3).red, 119);
+    try testing.assertEqual(layout.faderColour(3).blue, 255);
+}
+
+test "a deck file without fader colours falls back to the defaults" {
+    let layout = new Deck(new JsonObject());
+    try testing.assertEqual(layout.faderColour(1).red, 255);
+}

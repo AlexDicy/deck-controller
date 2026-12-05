@@ -11,6 +11,7 @@ import led;
 import LedDeck from led;
 import Rgb from led;
 import deck;
+import Deck from deck;
 import mqtt;
 import mixer;
 import Session from mixer;
@@ -235,28 +236,27 @@ syncLevels(LedDeck leds, int[] places, int brightness) {
     }
 }
 
-// The messages that set the LEDs whose level is known: every encoder, and each fader the daemon has
-// heard from. A fader it has not heard from is left alone rather than guessed at.
-knownLevels(LedDeck leds, int[] places, int brightness) -> uint[] {
+// The messages that give the four faders their colours.
+faderColourMessages(Deck layout) -> uint[] {
     let messages = new List<uint>();
-    for (long element = 0; element < 8; element++) {
-        if (element < 4 || places[element] >= 0) {
-            for (uint message in leds.setOne(element,
-                    led.elementLevel(element as int, places, brightness))) {
-                messages.push(message);
-            }
+    for (int index = 0; index < 4; index++) {
+        Rgb colour = layout.faderColour(index);
+        for (uint message in led.rgbMessages(layout.channel(), 4 + index, colour.red, colour.green,
+                colour.blue)) {
+            messages.push(message);
         }
     }
     return messages.toArray();
 }
 
 // Puts the deck back as it should look after it connects. The profile does not light the faders
-// itself, so everything known is sent: the levels, or darkness when the LEDs are off, and the state
-// colour.
+// itself, so they get their colours here, then every level, or darkness when the LEDs are off, and
+// the state colour. A fader that has not been heard from is lit at the brightness until it moves.
 restoreDeck(Ef44 ef44, LedDeck leds, int[] places, bool ledsOn, bool muted, bool deafened,
             int brightness) {
     syncLevels(leds, places, brightness);
-    ef44.send(ledsOn ? knownLevels(leds, places, brightness) : leds.blank());
+    ef44.send(faderColourMessages(deck.loadOrCreateDeck()));
+    ef44.send(ledsOn ? leds.restore() : leds.blank());
     if (ledsOn) {
         ef44.send(stateMessages(muted, deafened, brightness));
     }
