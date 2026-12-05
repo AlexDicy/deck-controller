@@ -385,6 +385,7 @@ export runDaemon() -> int {
     bool deafened = false;
     List<long> seen = new List<long>();
     long[] pressedAt = new long[4];
+    bool[] longFired = new bool[4];
     bool deckWasUp = false;
     int running = 1;
     while (running == 1) {
@@ -609,17 +610,22 @@ export runDaemon() -> int {
                         bool down = kind == 9 && parts.data2 > 0;
                         if (down) {
                             pressedAt[i] = now as long;
+                            longFired[i] = false;
                             publishEvent(sock, buttonTopic, "press");
                         } else {
                             publishEvent(sock, buttonTopic, "release");
-                            // A press that was never seen, because the profile only reports the
-                            // release, counts as a short one.
-                            long held = pressedAt[i] > 0 ? (now as long) - pressedAt[i] : 0;
                             pressedAt[i] = 0;
-                            if (i == layout.stateElement()) {
-                                if (held >= 600) {
-                                    deafened = !deafened;
-                                    log("deck: long press, deafen={deafened}");
+                            if (longFired[i]) {
+                                // The hold already deafened, while the button was still down.
+                                longFired[i] = false;
+                            } else if (i == layout.stateElement()) {
+                                // A short press mutes, unless the deck is deafened, in which case it
+                                // is the quick way back: it only turns deafen off. A release with no
+                                // press seen, because the profile only reports the release, counts as
+                                // a short press too.
+                                if (deafened) {
+                                    deafened = false;
+                                    log("deck: press while deafened, deafen off");
                                 } else {
                                     muted = !muted;
                                     log("deck: press, mute={muted}");
@@ -630,6 +636,16 @@ export runDaemon() -> int {
                     }
                 }
                 raw = ef44.next();
+            }
+            // A button held long enough deafens as soon as the time is up, not when it is let go.
+            for (int i = 0; i < 4; i++) {
+                if (pressedAt[i] > 0 && !longFired[i] && i == layout.stateElement()
+                        && (now as long) - pressedAt[i] >= 600) {
+                    longFired[i] = true;
+                    deafened = !deafened;
+                    changed = true;
+                    log("deck: long press, deafen={deafened}");
+                }
             }
             for (int i = 0; i < 8; i++) {
                 if (latest[i] < 0) {

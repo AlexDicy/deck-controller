@@ -130,7 +130,7 @@ export final class Deck {
         leds.set("stateElement", JsonNumber.of(0));
 
         JsonObject colours = new JsonObject();
-        colours.set("live", triple(0, 183, 255));
+        colours.set("live", triple(0, 0, 0));
         colours.set("muted", triple(255, 0, 0));
         colours.set("deafened", triple(255, 140, 0));
         leds.set("colours", colours);

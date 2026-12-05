@@ -6,10 +6,9 @@
 --   CC 32..39  intensity of element 0..7, 0..127
 --   CC 60..83  colour: three controllers per element (red, green, blue), 0..127 each, doubled here
 --
--- FULL is what `led_value` takes for full intensity. The previous version of this script passed 100
--- for it. If full brightness looks dimmer than it did, the unit is 0..255 on this firmware: set FULL
--- to 255.
-local FULL = 100
+-- FULL is what `led_value` takes for full intensity: 0..255 on this firmware (confirmed on the
+-- device; the first version of this script passed 100 and so never reached full brightness).
+local FULL = 255
 
 dc_rgb = dc_rgb or {}
 dc_level = dc_level or {}
