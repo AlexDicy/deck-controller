@@ -37,6 +37,7 @@ import PacketKind from mqtt;
 import ConnectResult from mqtt;
 import Path from @std.fs;
 import native;
+import positions;
 import midiin;
 import Ef44 from ef44;
 import HMIDIOUT from native;
@@ -227,10 +228,22 @@ public showDiscordState(HMIDIOUT? handle, bool muted, bool deafened, int brightn
     sendAll(handle, stateMessages(muted, deafened, brightness));
 }
 
-// Puts the deck back as it should look: the levels it had, or dark when the LEDs were switched off,
-// and the state colour. This is what a deck that was unplugged and came back needs.
-restoreDeck(Ef44 ef44, LedDeck leds, bool ledsOn, bool muted, bool deafened, int brightness) {
-    ef44.send(ledsOn ? leds.restore() : leds.blank());
+// Remembers, in the deck, the level every LED should hold at `brightness`, without sending anything.
+syncLevels(LedDeck leds, int[] places, int brightness) {
+    for (long element = 0; element < 8; element++) {
+        leds.setOne(element, led.elementLevel(element as int, places, brightness));
+    }
+}
+
+// Puts the deck back as it should look after it connects: the state colour always, and the levels only
+// when they differ from what the profile does on its own, which is when the LEDs were switched off or
+// the brightness was lowered. Sending levels otherwise would light a fader it has not heard from.
+restoreDeck(Ef44 ef44, LedDeck leds, int[] places, bool ledsOn, bool muted, bool deafened,
+            int brightness) {
+    syncLevels(leds, places, brightness);
+    if (!ledsOn || brightness != 100) {
+        ef44.send(ledsOn ? leds.restore() : leds.blank());
+    }
     if (ledsOn) {
         ef44.send(stateMessages(muted, deafened, brightness));
     }
@@ -342,6 +355,9 @@ export runDaemon() -> int {
     let layout = deck.loadOrCreateDeck();
     int[] controllers = layout.controllers();
     LedDeck leds = ledDeck();
+    int[] places = positions.load(8);
+    ulong nextSave = 0;
+    bool placesChanged = false;
     let ef44 = new Ef44(settings.midiInPort(), settings.midiOutPort());
 
     byte[] startup = new byte[512];
@@ -470,7 +486,7 @@ export runDaemon() -> int {
                     deckWasUp = true;
                     nextListed = now + 2000;
                     log("ef44: connected");
-                    restoreDeck(ef44, leds, ledsOn, muted, deafened, brightness);
+                    restoreDeck(ef44, leds, places, ledsOn, muted, deafened, brightness);
                 }
             }
             if (deckWasUp && !ef44.isConnected()) {
@@ -530,13 +546,17 @@ export runDaemon() -> int {
                         long? percent = parse.parseLong(payload);
                         if (percent != null) {
                             brightness = percent as int;
-                            ef44.send(leds.setAll(brightness));
-                            ef44.send(stateMessages(muted, deafened, brightness));
+                            syncLevels(leds, places, brightness);
+                            if (ledsOn) {
+                                ef44.send(leds.restore());
+                                ef44.send(stateMessages(muted, deafened, brightness));
+                            }
                             publishNumber(sock, ha.stateTopic(base, "brightness"), brightness);
                             log("led: every LED to {brightness}%");
                         }
                     } else if (topic == ledTopic) {
                         ledsOn = payload == "ON";
+                        syncLevels(leds, places, brightness);
                         ef44.send(ledsOn ? leds.restore() : leds.blank());
                         if (ledsOn) {
                             ef44.send(stateMessages(muted, deafened, brightness));
@@ -604,6 +624,25 @@ export runDaemon() -> int {
                 }
                 string name = i < 4 ? "encoder{i + 1}" : "fader{i - 3}";
                 publishNumber(sock, ha.stateTopic(base, name), latest[i]);
+                if (places[i] != latest[i]) {
+                    places[i] = latest[i];
+                    placesChanged = true;
+                }
+                // The profile lights a moved fader to its own scale, which ignores the brightness and
+                // the LEDs being off. Say what it should be straight after, so it is corrected before
+                // it is seen. Nothing to correct at full brightness with the LEDs on.
+                if (!ledsOn || (i >= 4 && brightness != 100)) {
+                    int level = ledsOn ? led.elementLevel(i, places, brightness) : 0;
+                    if (ledsOn) {
+                        leds.setOne(i, level);
+                    }
+                    ef44.send([led.controlMessage(layout.channel(), controllers[i], level)]);
+                }
+            }
+            if (placesChanged && now >= nextSave) {
+                positions.save(places);
+                placesChanged = false;
+                nextSave = now + 2000;
             }
 
             if (changed) {
@@ -691,6 +730,7 @@ export runDaemon() -> int {
         closesocket(sock);
         Sleep(5000);
     }
+    positions.save(places);
     ef44.disconnect();
     WSACleanup();
     return 0;

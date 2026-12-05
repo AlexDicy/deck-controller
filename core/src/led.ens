@@ -19,6 +19,15 @@ export controlMessage(int channel, int controller, int percent) -> uint {
     return midi.controlChange(channel, controller, scaled as int);
 }
 
+// What element `element`'s LED should show at `brightness`. A fader's LED follows its position, so
+// brightness scales that position down; every other LED just shows the brightness.
+export elementLevel(int element, int[] places, int brightness) -> int {
+    if (element >= 4 && places[element] >= 0) {
+        return (places[element] * brightness) / 127;
+    }
+    return brightness;
+}
+
 // The three messages that set one element's LED to an arbitrary colour. MIDI values are seven bits,
 // so each channel is scaled to 0..127 here and the profile doubles it back to 0..255.
 export rgbMessages(int channel, int element, int red, int green, int blue) -> uint[] {

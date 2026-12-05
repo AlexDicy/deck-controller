@@ -66,3 +66,17 @@ test "an index outside the deck produces nothing" {
     try testing.assertEqual(deck.setOne(5, 50).length, 0);
     try testing.assertEqual(deck.setOne(-1, 50).length, 0);
 }
+
+test "a fader's LED is its position scaled by the brightness" {
+    int[] places = [-1, -1, -1, -1, 127, 64, 0, -1];
+    try testing.assertEqual(led.elementLevel(4, places, 100), 100);
+    try testing.assertEqual(led.elementLevel(4, places, 50), 50);
+    try testing.assertEqual(led.elementLevel(5, places, 50), 25);
+    try testing.assertEqual(led.elementLevel(6, places, 80), 0);
+}
+
+test "an encoder or an unheard fader just shows the brightness" {
+    int[] places = [-1, -1, -1, -1, 127, 64, 0, -1];
+    try testing.assertEqual(led.elementLevel(0, places, 30), 30);
+    try testing.assertEqual(led.elementLevel(7, places, 30), 30);
+}

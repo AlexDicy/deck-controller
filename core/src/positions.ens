@@ -1,0 +1,69 @@
+// Where each control last was, remembered so the daemon can light a fader's LED to match its position.
+//
+// The profile makes a fader's LED follow the fader, but the daemon cannot read a position back from
+// the device: it only hears a fader when it moves. So it keeps the last position it heard, here, and
+// a restart does not forget it. A control that has never been heard from holds -1.
+import Path from @std.fs;
+import FileSystemError from @std.fs.error;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonError from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import config;
+
+export positionsFile() -> Path {
+    return config.configDirectory().join("positions.json");
+}
+
+// The stored positions, `count` of them, with -1 for any that are not known.
+export load(int count) -> int[] {
+    int[] values = new int[count];
+    for (int i = 0; i < count; i++) {
+        values[i] = -1;
+    }
+    Path file = positionsFile();
+    if (!file.exists()) {
+        return values;
+    }
+    JsonObject? object = (try Json.parse(try file.readText())).asObject();
+    JsonArray? listed = object?.get("positions")?.asArray();
+    if (listed != null) {
+        for (int i = 0; i < count && i < listed.length(); i++) {
+            long? found = listed.get(i).asLong();
+            if (found != null) {
+                values[i] = found as int;
+            }
+        }
+    }
+    return values;
+} catch (FileSystemError problem) {
+    int[] none = new int[count];
+    for (int i = 0; i < count; i++) {
+        none[i] = -1;
+    }
+    return none;
+} catch (JsonError problem) {
+    int[] none = new int[count];
+    for (int i = 0; i < count; i++) {
+        none[i] = -1;
+    }
+    return none;
+}
+
+export save(int[] values) {
+    JsonArray listed = new JsonArray();
+    for (int value in values) {
+        listed.push(JsonNumber.of(value as long));
+    }
+    JsonObject object = new JsonObject();
+    object.set("positions", listed);
+    Path file = positionsFile();
+    Path? directory = file.parent();
+    if (directory != null) {
+        try directory.createDirectories();
+    }
+    try file.writeTextAtomic(object.toString("  ") + "\n");
+} catch (FileSystemError problem) {
+    eprint("could not store the control positions: {problem.message}");
+}
