@@ -1,0 +1,15 @@
+package deck.settings {
+    ens "0.19";
+    version "0.1.0";
+
+    subsystem "windows";
+
+    native libc system;
+    native user32;
+    native gdi32;
+    native comctl32;
+    native comdlg32;
+    native dwmapi;
+    native uxtheme;
+    native advapi32;
+}

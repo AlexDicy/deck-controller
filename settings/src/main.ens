@@ -1,0 +1,1284 @@
+// The Deck Controller settings window: native Win32 controls styled like Windows 11 (visual styles
+// v6 through a run-time activation context, Segoe UI Variable, DWM dark title bar and Mica request,
+// per-monitor DPI), editing config.json and deck.json. All decisions live in mapping.ens, rules.ens
+// and store.ens; this file creates the controls, moves text between them and the documents, and runs
+// the message loop.
+//
+// The window procedure is a plain function C can call, so it cannot reach the documents. It only
+// paints (colours, the owner-drawn Save button) from what C hands it, and forwards commands, tab
+// changes and close requests to the thread's own queue as posted messages, which the loop in `run`
+// handles with the state in hand.
+import @std.environment;
+import Path from @std.fs;
+import Platform from @std.platform;
+import FileSystemError from @std.fs.error;
+import JsonArray from @std.json;
+import JsonError from @std.json;
+import JsonObject from @std.json;
+import @std.text.parse;
+import mapping;
+import Mapping from mapping;
+import rules;
+import store;
+
+external type HWND;
+external type TemplateName;
+
+external struct WndClass {
+    uint size = 0;
+    uint style = 0;
+    external (HWND?, uint, long, HWND?) -> long proc;
+    int classExtra = 0;
+    int windowExtra = 0;
+    long instance = 0;
+    long icon = 0;
+    long cursor = 0;
+    long background = 0;
+    string? menu = null;
+    string className = "";
+    long smallIcon = 0;
+}
+
+external struct Msg {
+    HWND? window = null;
+    uint message = 0;
+    long wparam = 0;
+    long lparam = 0;
+    uint time = 0;
+    int pointX = 0;
+    int pointY = 0;
+    uint privateData = 0;
+}
+
+external struct TabItem {
+    uint mask = 0;
+    uint state = 0;
+    uint stateMask = 0;
+    string? text = null;
+    int textMax = 0;
+    int image = 0;
+    long param = 0;
+}
+
+external struct ChooseColour {
+    uint size = 0;
+    HWND? owner = null;
+    long instance = 0;
+    uint result = 0;
+    long custom = 0;
+    uint flags = 0;
+    long data = 0;
+    long hook = 0;
+    TemplateName? templateName = null;
+}
+
+external struct CommonControls {
+    uint size = 0;
+    uint classes = 0;
+}
+
+external struct Rect {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+}
+
+external struct Point {
+    int x = 0;
+    int y = 0;
+}
+
+// ACTCTXA with the optional pointers as plain numbers, so that unused ones are written as 0.
+external struct ActCtx {
+    uint size = 0;
+    uint flags = 0;
+    string source = "";
+    ushort architecture = 0;
+    ushort language = 0;
+    long directory = 0;
+    long resource = 0;
+    long application = 0;
+    long module = 0;
+}
+
+external from user32 {
+    RegisterClassExA(WndClass wc) -> uint;
+    CreateWindowExA(uint exStyle, string className, string text, uint style, int x, int y, int w, int h,
+                    HWND? parent, long menu, long instance, long param) -> HWND?;
+    DefWindowProcA(HWND? window, uint message, long wparam, HWND? lparam) -> long;
+    DestroyWindow(HWND? window) -> int;
+    PostMessageA(HWND? window, uint message, long wparam, long lparam) -> int;
+    PostQuitMessage(int code);
+    GetMessageA(out Msg msg, HWND? window, uint min, uint max) -> int;
+    IsDialogMessageA(HWND? window, Msg msg) -> int;
+    TranslateMessage(Msg msg) -> int;
+    DispatchMessageA(Msg msg) -> long;
+    ShowWindow(HWND? window, int command) -> int;
+    UpdateWindow(HWND? window) -> int;
+    EnableWindow(HWND? window, int enable) -> int;
+    GetDlgItem(HWND? parent, int id) -> HWND?;
+    GetDlgCtrlID(HWND? window) -> int;
+    SetWindowTextA(HWND? window, string text) -> int;
+    GetWindowTextA(HWND? window, byte[] buffer, int max) -> int;
+    GetClassNameA(HWND? window, byte[] buffer, int max) -> int;
+    SendMessageA(HWND? window, uint message, long wparam, long lparam) -> long;
+    SendNotifyMessageA(HWND? window, uint message, long wparam, TabItem item) -> int;
+    SendDlgItemMessageA(HWND? window, int id, uint message, long wparam, string text) -> long;
+    SetWindowLongPtrA(HWND? window, int index, long value) -> long;
+    GetWindowLongPtrA(HWND? window, int index) -> long;
+    InvalidateRect(HWND? window, long rect, int erase) -> int;
+    LoadCursorA(long instance, long name) -> long;
+    SetTimer(HWND? window, long id, uint millis, long proc) -> long;
+    MessageBoxA(HWND? window, string text, string caption, uint kind) -> int;
+    EnumChildWindows(HWND? parent, (shared (HWND?, long) -> int) proc, long param) -> int;
+    SetProcessDpiAwarenessContext(long context) -> int;
+    GetDpiForSystem() -> uint;
+    AdjustWindowRectExForDpi(out Rect rect, uint style, int menu, uint exStyle, uint dpi) -> int;
+    GetSystemMetrics(int index) -> int;
+    GetCursorPos(out Point point) -> int;
+    GetWindowRect(HWND? window, out Rect rect) -> int;
+    GetDC(HWND? window) -> long;
+    IsWindowVisible(HWND? window) -> int;
+    SetWindowPos(HWND? window, HWND? after, int x, int y, int w, int h, uint flags) -> int;
+    ReleaseDC(HWND? window, long dc) -> int;
+    FillRect(long dc, Rect rect, long brush) -> int;
+    DrawTextA(long dc, string text, int count, Rect rect, uint format) -> int;
+}
+
+external from gdi32 {
+    GetStockObject(int kind) -> long;
+    SetDCBrushColor(long dc, uint colour) -> uint;
+    SetBkColor(long dc, uint colour) -> uint;
+    SetDCPenColor(long dc, uint colour) -> uint;
+    SetTextColor(long dc, uint colour) -> uint;
+    SetBkMode(long dc, int mode) -> int;
+    CreateSolidBrush(uint colour) -> long;
+    SelectObject(long dc, long object) -> long;
+    DeleteObject(long object) -> int;
+    RoundRect(long dc, int left, int top, int right, int bottom, int width, int height) -> int;
+    CreateFontA(int height, int width, int escapement, int orientation, int weight, int italic, int underline,
+                int strike, int charset, int precision, int clip, int quality, int pitch, string face) -> long;
+    GetTextFaceA(long dc, int count, byte[] buffer) -> int;
+}
+
+external from comctl32 {
+    InitCommonControlsEx(CommonControls controls) -> int;
+}
+
+external from comdlg32 {
+    ChooseColorA(out ChooseColour chooser) -> int;
+}
+
+external from dwmapi {
+    DwmSetWindowAttribute(HWND? window, uint attribute, out int value, uint size) -> int;
+}
+
+external from uxtheme {
+    SetWindowTheme(HWND? window, string name, long list) -> int;
+}
+
+external from advapi32 {
+    RegGetValueA(long key, string subKey, string value, uint flags, long type, out uint data, out uint size) -> int;
+}
+
+external from libc {
+    GetModuleHandleA(long name) -> long;
+    LoadLibraryA(string name) -> long;
+    GetProcAddress(long module, long name) -> (external (long, int) -> int)?;
+    GetTempPathA(uint size, byte[] buffer) -> uint;
+    CreateActCtxA(ActCtx context) -> long;
+    ActivateActCtx(long context, out long cookie) -> int;
+    malloc(long size) -> long;
+    memset(long target, int value, ulong size) -> long;
+    // The same C function twice under another name is not allowed, so this one takes the pointer
+    // Windows hands the window procedure (WM_NOTIFY, WM_DRAWITEM) as the handle type it arrives in.
+    memmove(byte[] destination, HWND? source, long count) -> long;
+}
+
+// Control ids. The thousands digit says which page the control belongs to, so a page can be shown
+// or hidden by walking its range.
+idTab() -> int {
+    return 9000;
+}
+
+idSave() -> int {
+    return 9001;
+}
+
+idClose() -> int {
+    return 9002;
+}
+
+idStatus() -> int {
+    return 9003;
+}
+
+idList() -> int {
+    return 3000;
+}
+
+idControl() -> int {
+    return 3001;
+}
+
+idGesture() -> int {
+    return 3002;
+}
+
+idAction() -> int {
+    return 3003;
+}
+
+idTargets() -> int {
+    return 3004;
+}
+
+idAdd() -> int {
+    return 3005;
+}
+
+idUpdate() -> int {
+    return 3006;
+}
+
+idRemove() -> int {
+    return 3007;
+}
+
+idHint() -> int {
+    return 3104;
+}
+
+// Messages the window procedure posts to the loop.
+postedCommand() -> uint {
+    return 0x8000;
+}
+
+postedTabChange() -> uint {
+    return 0x8001;
+}
+
+postedFormLoaded() -> uint {
+    return 0x8002;
+}
+
+postedCloseRequest() -> uint {
+    return 0x8003;
+}
+
+// Colours as 0x00BBGGRR. `dark` follows the system app theme.
+backgroundColour(bool dark) -> uint {
+    if (dark) {
+        return 0x202020;
+    }
+    return 0xF3F3F3;
+}
+
+fieldColour(bool dark) -> uint {
+    if (dark) {
+        return 0x2B2B2B;
+    }
+    return 0xFFFFFF;
+}
+
+textColour(bool dark) -> uint {
+    if (dark) {
+        return 0xFFFFFF;
+    }
+    return 0x1B1B1B;
+}
+
+mutedColour(bool dark) -> uint {
+    if (dark) {
+        return 0xA0A0A0;
+    }
+    return 0x605E5C;
+}
+
+// The accent of the Save button: light #0067C0, dark #4CC2FF; hover and press shift it.
+accentColour(bool dark, int level) -> uint {
+    if (dark) {
+        if (level == 2) {
+            return 0xE0A93A;
+        } else if (level == 1) {
+            return 0xFFCD6B;
+        }
+        return 0xFFC24C;
+    }
+    if (level == 2) {
+        return 0x8C4E00;
+    } else if (level == 1) {
+        return 0x9E5A00;
+    }
+    return 0xC06700;
+}
+
+// Reading a number out of the bytes C wrote.
+byteAt(byte[] raw, int at) -> long {
+    return (raw[at] as long) & 255;
+}
+
+intAt(byte[] raw, int at) -> long {
+    long value = byteAt(raw, at) | (byteAt(raw, at + 1) << 8) | (byteAt(raw, at + 2) << 16) | (byteAt(raw, at + 3) << 24);
+    if (value >= 0x80000000L) {
+        value = value - 0x100000000L;
+    }
+    return value;
+}
+
+pointerAt(byte[] raw, int at) -> long {
+    return byteAt(raw, at) | (byteAt(raw, at + 1) << 8) | (byteAt(raw, at + 2) << 16) | (byteAt(raw, at + 3) << 24)
+        | (byteAt(raw, at + 4) << 32) | (byteAt(raw, at + 5) << 40) | (byteAt(raw, at + 6) << 48)
+        | (byteAt(raw, at + 7) << 56);
+}
+
+// Painting for the four WM_CTLCOLOR messages. A swatch (a STATIC whose user data holds its colour)
+// shows that colour; the rest follow the theme through the DC brush.
+paintControl(HWND? window, uint message, long dc, HWND? control) -> long {
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    uint background = backgroundColour(dark);
+    uint text = textColour(dark);
+    if (message == 0x0138) {
+        long data = GetWindowLongPtrA(control, -21);
+        if (data != 0) {
+            SetDCBrushColor(dc, (data & 0xFFFFFF) as uint);
+            return GetStockObject(18);
+        }
+        int id = GetDlgCtrlID(control);
+        if (id == idStatus() || id == idHint()) {
+            text = mutedColour(dark);
+        }
+    } else if (message == 0x0133 || message == 0x0134) {
+        background = fieldColour(dark);
+    }
+    SetTextColor(dc, text);
+    SetBkColor(dc, background);
+    SetDCBrushColor(dc, background);
+    return GetStockObject(18);
+}
+
+// WM_DRAWITEM for every owner-drawn button. Save is a flat rounded accent rectangle; the page tabs
+// are flat text with an accent underline under the chosen one; the others are flat rounded
+// rectangles with a thin border. The button's user data holds bit 0 "pointer is over it" and bit 1
+// "this tab is the page shown".
+drawButton(HWND? window, HWND? item) {
+    byte[] raw = new byte[64];
+    memmove(raw, item, 64);
+    int id = intAt(raw, 4) as int;
+    long state = intAt(raw, 16);
+    long dc = pointerAt(raw, 32);
+    Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
+                 bottom: intAt(raw, 52) as int};
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    HWND? button = GetDlgItem(window, id);
+    long data = GetWindowLongPtrA(button, -21);
+    bool hot = (data & 1) != 0;
+    bool chosen = (data & 2) != 0;
+    bool pressed = (state & 1) != 0;
+    int level = 0;
+    if (pressed) {
+        level = 2;
+    } else if (hot) {
+        level = 1;
+    }
+    SetDCBrushColor(dc, backgroundColour(dark));
+    FillRect(dc, area, GetStockObject(18));
+    int rounding = (area.bottom - area.top) / 3;
+    uint ink = textColour(dark);
+    SelectObject(dc, GetStockObject(18));
+    if (id == idSave()) {
+        SetDCBrushColor(dc, accentColour(dark, level));
+        SelectObject(dc, GetStockObject(8));
+        RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, rounding, rounding);
+        ink = 0xFFFFFF;
+        if (dark) {
+            ink = 0x000000;
+        }
+    } else if (id >= 9010 && id < 9013) {
+        if (!chosen) {
+            ink = mutedColour(dark);
+        }
+        if (level > 0) {
+            SetDCBrushColor(dc, neutralColour(dark, level + 1));
+            SelectObject(dc, GetStockObject(8));
+            RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, rounding, rounding);
+        }
+        if (chosen) {
+            int thickness = (area.bottom - area.top) / 11;
+            if (thickness < 3) {
+                thickness = 3;
+            }
+            int inset = (area.right - area.left) / 5;
+            SetDCBrushColor(dc, accentColour(dark, 0));
+            SelectObject(dc, GetStockObject(8));
+            RoundRect(dc, area.left + inset, area.bottom - thickness, area.right - inset + 1, area.bottom + 1,
+                      thickness, thickness);
+        }
+    } else {
+        SetDCBrushColor(dc, neutralColour(dark, level));
+        SetDCPenColor(dc, neutralBorder(dark));
+        SelectObject(dc, GetStockObject(19));
+        RoundRect(dc, area.left, area.top, area.right, area.bottom, rounding, rounding);
+    }
+    SetBkMode(dc, 1);
+    SetTextColor(dc, ink);
+    SelectObject(dc, SendMessageA(button, 0x0031, 0, 0));
+    DrawTextA(dc, textOf(window, id), -1, area, 0x25);
+}
+
+// Fill of an ordinary button: level 0 resting, 1 pointer over, 2 pressed; 3 is a tab with the pointer
+// over it and 4 a pressed tab.
+neutralColour(bool dark, int level) -> uint {
+    if (dark) {
+        if (level == 2 || level == 4) {
+            return 0x262626;
+        } else if (level == 1) {
+            return 0x383838;
+        }
+        return 0x2D2D2D;
+    }
+    if (level == 2 || level == 4) {
+        return 0xE6E6E6;
+    } else if (level == 1) {
+        return 0xF6F6F6;
+    } else if (level == 3) {
+        return 0xE9E9E9;
+    }
+    return 0xFFFFFF;
+}
+
+neutralBorder(bool dark) -> uint {
+    if (dark) {
+        return 0x4D4D4D;
+    }
+    return 0xD1D1D1;
+}
+
+// The window procedure.
+wndProc(HWND? window, uint message, long wparam, HWND? lparam) -> long {
+    if (message == 0x0138 || message == 0x0133 || message == 0x0134 || message == 0x0135) {
+        return paintControl(window, message, wparam, lparam);
+    } else if (message == 0x002B) {
+        drawButton(window, lparam);
+        return 1;
+    } else if (message == 0x0111) {
+        PostMessageA(window, postedCommand(), wparam, 0);
+        return 0;
+    } else if (message == 0x0010) {
+        PostMessageA(window, postedCloseRequest(), 0, 0);
+        return 0;
+    } else if (message == 0x0002) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcA(window, message, wparam, lparam);
+}
+
+// Scales a layout number written for 96 dpi.
+px(int value, int d) -> int {
+    return (value * d + 48) / 96;
+}
+
+// A child control. Coordinates are at 96 dpi; the font and theme are applied to all of them later.
+make(HWND? parent, int d, string className, string text, int style, uint exStyle, int x, int y, int w, int h,
+     int id) {
+    CreateWindowExA(exStyle, className, text, (0x50000000 | style) as uint, px(x, d), px(y, d), px(w, d), px(h, d),
+                    parent, id as long, 0, 0);
+}
+
+label(HWND? parent, int d, string text, int x, int y, int w, int id) {
+    make(parent, d, "STATIC", text, 0, 0, x, y, w, 20, id);
+}
+
+heading(HWND? parent, int d, string text, int x, int y, int id) {
+    make(parent, d, "STATIC", text, 0, 0, x, y, 568, 24, id);
+}
+
+edit(HWND? parent, int d, int x, int y, int w, int id, bool masked) {
+    int style = 0x10000 | 0x80;
+    if (masked) {
+        style = style | 0x20;
+    }
+    make(parent, d, "EDIT", "", style, 0x200, x, y, w, 28, id);
+}
+
+combo(HWND? parent, int d, int x, int y, int w, int id) {
+    make(parent, d, "COMBOBOX", "", 0x10000 | 0x200000 | 3, 0, x, y, w, 200, id);
+    SendMessageA(GetDlgItem(parent, id), 0x0153, -1, px(20, d));
+}
+
+button(HWND? parent, int d, string text, int x, int y, int w, int id) {
+    make(parent, d, "BUTTON", text, 0x10000 | 0xB, 0, x, y, w, 32, id);
+}
+
+textOf(HWND? parent, int id) -> string {
+    byte[] buffer = new byte[2048];
+    int count = GetWindowTextA(GetDlgItem(parent, id), buffer, 2048);
+    if (count <= 0) {
+        return "";
+    }
+    byte[] used = new byte[count];
+    for (int i = 0; i < count as int; i++) {
+        used[i] = buffer[i];
+    }
+    return string.fromBytesLossy(used);
+}
+
+setText(HWND? parent, int id, string text) {
+    SetWindowTextA(GetDlgItem(parent, id), text);
+}
+
+status(HWND? parent, string text) {
+    setText(parent, idStatus(), text);
+}
+
+fillCombo(HWND? parent, int id, string[] items) {
+    SendMessageA(GetDlgItem(parent, id), 0x014B, 0, 0);
+    for (string item in items) {
+        SendDlgItemMessageA(parent, id, 0x0143, 0, item);
+    }
+}
+
+selection(HWND? parent, int id) -> int {
+    return SendMessageA(GetDlgItem(parent, id), 0x0147, 0, 0) as int;
+}
+
+select(HWND? parent, int id, int index) {
+    SendMessageA(GetDlgItem(parent, id), 0x014E, index, 0);
+}
+
+indexOf(string[] items, string wanted) -> int {
+    for (int i = 0; i < items.length; i++) {
+        if (items[i] == wanted) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The fields of the Connections page: where each lives in config.json, its label and its default.
+fieldCount() -> int {
+    return 10;
+}
+
+fieldSection(int i) -> string {
+    string[] names = ["midi", "midi", "mqtt", "mqtt", "mqtt", "mqtt", "mqtt", "mqtt", "discord", "discord"];
+    return names[i];
+}
+
+fieldKey(int i) -> string {
+    string[] names = ["inPort", "outPort", "host", "port", "username", "password", "baseTopic",
+                      "discoveryPrefix", "clientId", "clientSecret"];
+    return names[i];
+}
+
+fieldLabel(int i) -> string {
+    string[] names = ["Input port", "Output port", "Host", "Port", "Username", "Password", "Base topic",
+                      "Discovery prefix", "Client id", "Client secret"];
+    return names[i];
+}
+
+fieldDefault(int i) -> string {
+    string[] names = ["Intech Grid MIDI", "Intech Grid MIDI", "", "1883", "", "", "ef44", "homeassistant", "", ""];
+    return names[i];
+}
+
+fieldValue(JsonObject config, int i) -> string {
+    if (i == 3) {
+        return store.getNumberText(config, fieldSection(i), fieldKey(i), fieldDefault(i));
+    }
+    return store.getText(config, fieldSection(i), fieldKey(i), fieldDefault(i));
+}
+
+// The row of a field on the Connections page: two fields per row.
+fieldRowY(int i) -> int {
+    int[] rows = [90, 180, 222, 264, 360];
+    return rows[i / 2];
+}
+
+createControls(HWND? window, int d) {
+    // The page tabs are three owner-drawn flat buttons: the tab control cannot take a dark theme.
+    string[] pages = ["Connections", "Panel", "Mappings"];
+    int[] widths = [120, 90, 110];
+    int tabX = 16;
+    for (int i = 0; i < 3; i++) {
+        make(window, d, "BUTTON", pages[i], 0x10000 | 0xB, 0, tabX, 12, widths[i], 34, 9010 + i);
+        tabX = tabX + widths[i] + 8;
+    }
+
+    heading(window, d, "MIDI", 16, 60, 1200);
+    heading(window, d, "Home Assistant (MQTT)", 16, 150, 1201);
+    heading(window, d, "Discord", 16, 330, 1202);
+    for (int i = 0; i < fieldCount(); i++) {
+        int y = fieldRowY(i);
+        if (i % 2 == 0) {
+            label(window, d, fieldLabel(i), 16, y + 5, 96, 1100 + i);
+            edit(window, d, 116, y, 180, 1000 + i, i == 5 || i == 9);
+        } else {
+            label(window, d, fieldLabel(i), 320, y + 5, 104, 1100 + i);
+            edit(window, d, 428, y, 156, 1000 + i, i == 5 || i == 9);
+        }
+    }
+
+    heading(window, d, "Fader LED colours", 16, 60, 2200);
+    string[] channels = ["Red", "Green", "Blue"];
+    for (int c = 0; c < 3; c++) {
+        label(window, d, channels[c], 120 + c * 70, 92, 62, 2120 + c);
+    }
+    for (int i = 0; i < 4; i++) {
+        int y = 116 + i * 40;
+        label(window, d, "Fader {i + 1}", 16, y + 5, 96, 2100 + i);
+        for (int c = 0; c < 3; c++) {
+            edit(window, d, 120 + c * 70, y, 62, 2000 + i * 3 + c, false);
+        }
+        make(window, d, "STATIC", "", 0x800000, 0, 340, y, 44, 28, 2020 + i);
+        button(window, d, "Choose...", 394, y - 2, 110, 2030 + i);
+    }
+    heading(window, d, "Encoder modes", 16, 288, 2201);
+    for (int i = 0; i < 4; i++) {
+        int y = 320 + i * 34;
+        label(window, d, "Encoder {i + 1}", 16, y + 5, 96, 2110 + i);
+        combo(window, d, 120, y, 220, 2040 + i);
+        fillCombo(window, 2040 + i, rules.modeNames());
+    }
+
+    heading(window, d, "Mappings", 16, 60, 3200);
+    make(window, d, "LISTBOX", "", 0x10000 | 0x200000 | 0x100 | 1, 0x200, 16, 90, 568, 150, idList());
+    label(window, d, "Control", 16, 257, 70, 3100);
+    combo(window, d, 90, 252, 150, idControl());
+    fillCombo(window, idControl(), mapping.controlNames());
+    label(window, d, "Gesture", 264, 257, 60, 3101);
+    combo(window, d, 328, 252, 150, idGesture());
+    fillCombo(window, idGesture(), mapping.gestureNames());
+    label(window, d, "Action", 16, 295, 70, 3102);
+    combo(window, d, 90, 290, 260, idAction());
+    label(window, d, "Targets", 16, 333, 70, 3103);
+    edit(window, d, 90, 328, 494, idTargets(), false);
+    label(window, d, "Executable names separated by commas, e.g. spotify.exe, steam.exe", 90, 362, 494, idHint());
+    button(window, d, "Add", 16, 392, 100, idAdd());
+    button(window, d, "Update selected", 124, 392, 140, idUpdate());
+    button(window, d, "Remove selected", 272, 392, 140, idRemove());
+
+    make(window, d, "STATIC", "", 0, 0, 16, 474, 350, 36, idStatus());
+    make(window, d, "BUTTON", "Save", 0x10000 | 0xB, 0, 376, 472, 100, 32, idSave());
+    button(window, d, "Close", 484, 472, 100, idClose());
+}
+
+// Applied to every child by EnumChildWindows.
+setFontOf(HWND? control, long font) -> int {
+    SendMessageA(control, 0x0030, font, 1);
+    return 1;
+}
+
+className(HWND? control) -> string {
+    byte[] buffer = new byte[64];
+    int count = GetClassNameA(control, buffer, 64);
+    if (count <= 0) {
+        return "";
+    }
+    byte[] used = new byte[count];
+    for (int i = 0; i < count as int; i++) {
+        used[i] = buffer[i];
+    }
+    return string.fromBytesLossy(used);
+}
+
+// Gives edits, combos, lists, buttons and the tab strip their dark (`mode` 1) or light (0) theme.
+themeOf(HWND? control, long mode) -> int {
+    string kind = className(control);
+    if (mode == 1) {
+        if (kind == "Edit" || kind == "ComboBox") {
+            SetWindowTheme(control, "DarkMode_CFD", 0);
+            if (kind == "Edit") {
+                // The sunken 3-D edge is light; a thin plain border sits better on the dark fill.
+                SetWindowLongPtrA(control, -20, GetWindowLongPtrA(control, -20) & 0xFFFFFDFFL);
+                SetWindowLongPtrA(control, -16, GetWindowLongPtrA(control, -16) | 0x800000);
+                SetWindowPos(control, null, 0, 0, 0, 0, 0x27);
+            }
+        } else if (kind == "ListBox" || kind == "Button" || kind == "SysTabControl32") {
+            SetWindowTheme(control, "DarkMode_Explorer", 0);
+            if (kind == "ListBox") {
+                SetWindowLongPtrA(control, -20, GetWindowLongPtrA(control, -20) & 0xFFFFFDFFL);
+                SetWindowLongPtrA(control, -16, GetWindowLongPtrA(control, -16) | 0x800000);
+                SetWindowPos(control, null, 0, 0, 0, 0, 0x27);
+            }
+        }
+    } else if (kind == "ListBox") {
+        SetWindowTheme(control, "Explorer", 0);
+    }
+    return 1;
+}
+
+createFont(int height, int weight, string face) -> long {
+    return CreateFontA(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face);
+}
+
+// True when the system has a font by this name: it is selected into a DC and the name read back.
+hasFont(HWND? window, string face) -> bool {
+    long dc = GetDC(window);
+    long font = createFont(-12, 400, face);
+    long old = SelectObject(dc, font);
+    byte[] buffer = new byte[64];
+    int count = GetTextFaceA(dc, 64, buffer);
+    SelectObject(dc, old);
+    DeleteObject(font);
+    ReleaseDC(window, dc);
+    if (count <= 1) {
+        return false;
+    }
+    byte[] used = new byte[count - 1];
+    for (int i = 0; i < count - 1; i++) {
+        used[i] = buffer[i];
+    }
+    return string.fromBytesLossy(used) == face;
+}
+
+// Body font (9 pt) on every control, a 600-weight 16 px font on the section headings.
+applyFonts(HWND? window, int dpi, bool dark) {
+    string face = "Segoe UI";
+    if (hasFont(window, "Segoe UI Variable Text")) {
+        face = "Segoe UI Variable Text";
+    }
+    long body = createFont(0 - (9 * dpi + 36) / 72, 400, face);
+    long title = createFont(0 - (16 * dpi + 48) / 96, 600, face);
+    EnumChildWindows(window, (control, font) -> setFontOf(control, font), body);
+    long mode = 0;
+    if (dark) {
+        mode = 1;
+    }
+    EnumChildWindows(window, (control, kind) -> themeOf(control, kind), mode);
+    for (int p = 1; p <= 3; p++) {
+        for (int n = 200; n < 210; n++) {
+            HWND? child = GetDlgItem(window, p * 1000 + n);
+            if (child != null) {
+                SendMessageA(child, 0x0030, title, 1);
+            }
+        }
+    }
+    SendMessageA(window, 0x0030, body, 1);
+}
+
+showPage(HWND? window, int page) {
+    for (int p = 1; p <= 3; p++) {
+        int command = 0;
+        if (p == page) {
+            command = 5;
+        }
+        for (int n = 0; n < 300; n++) {
+            HWND? child = GetDlgItem(window, p * 1000 + n);
+            if (child != null) {
+                ShowWindow(child, command);
+            }
+        }
+    }
+    if (page == 3) {
+        applyGestureState(window);
+    }
+}
+
+// The gesture combo only means something for a button.
+applyGestureState(HWND? window) {
+    int index = selection(window, idControl());
+    string[] controls = mapping.controlNames();
+    int enable = 1;
+    if (index >= 0 && mapping.isFader(controls[index])) {
+        enable = 0;
+    }
+    EnableWindow(GetDlgItem(window, idGesture()), enable);
+}
+
+// Puts the actions that suit the chosen control into the action combo, keeping `keep` selected when it
+// is among them.
+refreshActions(HWND? window, string keep) {
+    int index = selection(window, idControl());
+    string[] controls = mapping.controlNames();
+    string[] actions = [];
+    if (index >= 0) {
+        actions = mapping.actionsFor(controls[index]);
+    }
+    fillCombo(window, idAction(), actions);
+    int found = indexOf(actions, keep);
+    if (found < 0 && actions.length > 0) {
+        found = 0;
+    }
+    select(window, idAction(), found);
+    applyGestureState(window);
+}
+
+fillMappingList(HWND? window, JsonArray list, int selected) {
+    SendMessageA(GetDlgItem(window, idList()), 0x0184, 0, 0);
+    for (string line in mapping.lines(list)) {
+        SendDlgItemMessageA(window, idList(), 0x0180, 0, line);
+    }
+    SendMessageA(GetDlgItem(window, idList()), 0x0186, selected, 0);
+}
+
+// Shows a mapping in the form below the list.
+showMapping(HWND? window, Mapping shown) {
+    select(window, idControl(), indexOf(mapping.controlNames(), shown.control));
+    refreshActions(window, shown.action);
+    select(window, idGesture(), indexOf(mapping.gestureNames(), shown.gesture));
+    setText(window, idTargets(), shown.targets);
+}
+
+// The mapping the form describes.
+readMapping(HWND? window) -> Mapping {
+    string[] controls = mapping.controlNames();
+    int controlIndex = selection(window, idControl());
+    string control = "";
+    string gesture = "";
+    string action = "";
+    if (controlIndex >= 0) {
+        control = controls[controlIndex];
+        string[] actions = mapping.actionsFor(control);
+        int actionIndex = selection(window, idAction());
+        if (actionIndex >= 0 && actionIndex < actions.length) {
+            action = actions[actionIndex];
+        }
+        int gestureIndex = selection(window, idGesture());
+        if (!mapping.isFader(control) && gestureIndex >= 0) {
+            gesture = mapping.gestureNames()[gestureIndex];
+        }
+    }
+    return {control: control, gesture: gesture, action: action, targets: textOf(window, idTargets())};
+}
+
+colourEdit(int fader, int channel) -> int {
+    return 2000 + fader * 3 + channel;
+}
+
+// Paints fader `fader`'s swatch from its three edits when they hold a colour.
+refreshSwatch(HWND? window, int fader) {
+    int[] values = [0, 0, 0];
+    string[] names = ["Red", "Green", "Blue"];
+    for (int c = 0; c < 3; c++) {
+        string text = textOf(window, colourEdit(fader, c));
+        if (!rules.checkChannel(names[c], text).isEmpty()) {
+            return;
+        }
+        values[c] = (parse.parseLong(text.trim()) ?? 0) as int;
+    }
+    uint colour = rules.colourRef(values[0], values[1], values[2]);
+    HWND? swatch = GetDlgItem(window, 2020 + fader);
+    long wanted = (colour as long) | 0x1000000;
+    if (GetWindowLongPtrA(swatch, -21) != wanted) {
+        SetWindowLongPtrA(swatch, -21, wanted);
+        InvalidateRect(swatch, 0, 1);
+    }
+}
+
+// True when the user chose a colour.
+pickColour(HWND? window, int fader) -> bool {
+    int[] values = [0, 0, 0];
+    for (int c = 0; c < 3; c++) {
+        values[c] = (parse.parseLong(textOf(window, colourEdit(fader, c)).trim()) ?? 0) as int;
+        if (values[c] < 0 || values[c] > 255) {
+            values[c] = 0;
+        }
+    }
+    long custom = malloc(64);
+    memset(custom, 0, 64);
+    ChooseColour chooser = {size: ChooseColour.byteSize, owner: window,
+                            result: rules.colourRef(values[0], values[1], values[2]), custom: custom, flags: 1};
+    if (ChooseColorA(out chooser) == 0) {
+        return false;
+    }
+    setText(window, colourEdit(fader, 0), "{rules.redOf(chooser.result)}");
+    setText(window, colourEdit(fader, 1), "{rules.greenOf(chooser.result)}");
+    setText(window, colourEdit(fader, 2), "{rules.blueOf(chooser.result)}");
+    refreshSwatch(window, fader);
+    return true;
+}
+
+// The two documents, the text they had when loaded (so only a changed file is written), the page
+// being shown and whether the form holds edits that were not saved.
+final class State {
+    JsonObject config;
+    JsonObject deck;
+    string configText;
+    string deckText;
+    Path directory;
+    int page;
+    bool dirty;
+
+    constructor(this.config, this.deck, this.directory) {
+        this.configText = config.toString("  ");
+        this.deckText = deck.toString("  ");
+        this.page = 1;
+        this.dirty = false;
+    }
+}
+
+loadForm(HWND? window, State state) {
+    for (int i = 0; i < fieldCount(); i++) {
+        setText(window, 1000 + i, fieldValue(state.config, i));
+    }
+    for (int i = 0; i < 4; i++) {
+        string[] fallback = store.defaultFader(i).split(",");
+        for (int c = 0; c < 3; c++) {
+            int fallbackValue = (parse.parseLong(fallback[c]) ?? 0) as int;
+            setText(window, colourEdit(i, c), "{store.faderChannel(state.deck, i, c, fallbackValue)}");
+        }
+        refreshSwatch(window, i);
+        select(window, 2040 + i, rules.modeIndex(store.getMode(state.deck, i)));
+    }
+    fillMappingList(window, store.mappings(state.deck), -1);
+    select(window, idControl(), 0);
+    refreshActions(window, "");
+    select(window, idGesture(), 0);
+    // The edits above queue their change notices; this message comes after them and clears the flag.
+    PostMessageA(window, postedFormLoaded(), 0, 0);
+}
+
+// Checks every field; empty text means all is well, otherwise the first problem.
+validateForm(HWND? window) -> string {
+    string problem = rules.checkPort(textOf(window, 1003));
+    if (!problem.isEmpty()) {
+        return problem;
+    }
+    string[] names = ["Red", "Green", "Blue"];
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 3; c++) {
+            problem = rules.checkChannel("Fader {i + 1} " + names[c].toLowerAscii(), textOf(window, colourEdit(i, c)));
+            if (!problem.isEmpty()) {
+                return problem;
+            }
+        }
+        string[] modes = rules.modeNames();
+        int chosen = selection(window, 2040 + i);
+        if (chosen < 0 || chosen >= modes.length) {
+            return "Choose a mode for encoder {i + 1}.";
+        }
+        problem = rules.checkMode(modes[chosen]);
+        if (!problem.isEmpty()) {
+            return problem;
+        }
+    }
+    return "";
+}
+
+// Copies the form into the documents, touching only what differs from what the documents show.
+storeForm(HWND? window, State state) {
+    for (int i = 0; i < fieldCount(); i++) {
+        string typed = textOf(window, 1000 + i);
+        if (typed == fieldValue(state.config, i)) {
+            continue;
+        }
+        if (i == 3) {
+            store.setNumber(state.config, fieldSection(i), fieldKey(i), parse.parseLong(typed.trim()) ?? 1883);
+        } else {
+            store.setText(state.config, fieldSection(i), fieldKey(i), typed);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        string[] fallback = store.defaultFader(i).split(",");
+        bool changed = false;
+        int[] values = [0, 0, 0];
+        for (int c = 0; c < 3; c++) {
+            int fallbackValue = (parse.parseLong(fallback[c]) ?? 0) as int;
+            values[c] = (parse.parseLong(textOf(window, colourEdit(i, c)).trim()) ?? 0) as int;
+            if (values[c] != store.faderChannel(state.deck, i, c, fallbackValue)) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            store.setFaderColour(state.deck, i, values[0], values[1], values[2]);
+        }
+        string mode = rules.modeNames()[selection(window, 2040 + i)];
+        if (mode != store.getMode(state.deck, i)) {
+            store.setMode(state.deck, i, mode);
+        }
+    }
+}
+
+save(HWND? window, State state) {
+    string problem = validateForm(window);
+    if (!problem.isEmpty()) {
+        status(window, problem);
+        return;
+    }
+    storeForm(window, state);
+    if (state.config.toString("  ") != state.configText) {
+        try store.saveObject(state.directory.join("config.json"), state.config);
+        state.configText = state.config.toString("  ");
+    }
+    if (state.deck.toString("  ") != state.deckText) {
+        try store.saveObject(state.directory.join("deck.json"), state.deck);
+        state.deckText = state.deck.toString("  ");
+    }
+    state.dirty = false;
+    status(window, "Saved. Restart DeckController to apply.");
+} catch (FileSystemError failure) {
+    status(window, "Could not save: " + failure.message);
+}
+
+// The list selection as an index, -1 when none.
+selectedMapping(HWND? window) -> int {
+    return SendMessageA(GetDlgItem(window, idList()), 0x0188, 0, 0) as int;
+}
+
+editMapping(HWND? window, State state, string how) {
+    JsonArray list = store.mappings(state.deck);
+    int index = selectedMapping(window);
+    if (how != "add" && index < 0) {
+        status(window, "Select a mapping in the list first.");
+        return;
+    }
+    if (how == "remove") {
+        mapping.removeAt(list, index);
+        fillMappingList(window, list, -1);
+        state.dirty = true;
+        status(window, "Mapping removed. Press Save to keep the change.");
+        return;
+    }
+    Mapping edited = readMapping(window);
+    string problem = mapping.validate(edited);
+    if (!problem.isEmpty()) {
+        status(window, problem);
+        return;
+    }
+    if (how == "add") {
+        mapping.applyEdit(list, -1, edited);
+        fillMappingList(window, list, (list.length() - 1) as int);
+    } else {
+        mapping.applyEdit(list, index, edited);
+        fillMappingList(window, list, index);
+    }
+    state.dirty = true;
+    status(window, "Mapping changed. Press Save to keep the change.");
+}
+
+// Closes the window, after asking when there are edits that were not saved.
+requestClose(HWND? window, State state) {
+    if (state.dirty) {
+        if (MessageBoxA(window, "There are unsaved changes. Close without saving?", "Deck Controller settings",
+                        0x24) != 6) {
+            return;
+        }
+    }
+    DestroyWindow(window);
+}
+
+onCommand(HWND? window, State state, int id, int code) {
+    if (id >= 9010 && id < 9013) {
+        switchPage(window, state, id - 9010 + 1);
+    } else if (id == idClose() || id == 2) {
+        requestClose(window, state);
+    } else if (id == idSave()) {
+        save(window, state);
+    } else if (id == idAdd()) {
+        editMapping(window, state, "add");
+    } else if (id == idUpdate()) {
+        editMapping(window, state, "update");
+    } else if (id == idRemove()) {
+        editMapping(window, state, "remove");
+    } else if (id == idList() && code == 1) {
+        int index = selectedMapping(window);
+        JsonArray list = store.mappings(state.deck);
+        if (index >= 0 && index < list.length()) {
+            JsonObject? object = list.get(index).asObject();
+            if (object != null) {
+                showMapping(window, mapping.fromJson(object));
+            }
+        }
+    } else if (id == idControl() && code == 1) {
+        refreshActions(window, "");
+    } else if (id >= 2030 && id < 2034) {
+        if (pickColour(window, id - 2030)) {
+            state.dirty = true;
+        }
+    } else if (id >= 1000 && id < 2100 && code == 0x300) {
+        // EN_CHANGE of a connection or colour edit.
+        state.dirty = true;
+    } else if (id >= 2040 && id < 2044 && code == 1) {
+        state.dirty = true;
+    }
+}
+
+// Marks which tab is the page shown (bit 1 of its user data) and shows that page.
+switchPage(HWND? window, State state, int page) {
+    state.page = page;
+    for (int k = 0; k < 3; k++) {
+        HWND? tab = GetDlgItem(window, 9010 + k);
+        long data = GetWindowLongPtrA(tab, -21) & 1;
+        if (k + 1 == page) {
+            data = data | 2;
+        }
+        SetWindowLongPtrA(tab, -21, data);
+        InvalidateRect(tab, 0, 1);
+    }
+    showPage(window, page);
+}
+
+// Sets bit 0 of a button's user data while the pointer is over it, and repaints it when that changes.
+hoverOne(HWND? window, int id) {
+    HWND? button = GetDlgItem(window, id);
+    if (button == null || IsWindowVisible(button) == 0) {
+        return;
+    }
+    Point at = {};
+    GetCursorPos(out at);
+    Rect area = {};
+    GetWindowRect(button, out area);
+    long inside = 0;
+    if (at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom) {
+        inside = 1;
+    }
+    long data = GetWindowLongPtrA(button, -21);
+    long wanted = (data & 2) | inside;
+    if (data != wanted) {
+        SetWindowLongPtrA(button, -21, wanted);
+        InvalidateRect(button, 0, 1);
+    }
+}
+
+// A window that does not track the mouse hears nothing when the pointer enters a button, so the
+// timer looks at where the pointer is.
+onTimer(HWND? window) {
+    int[] ids = [9001, 9002, 9010, 9011, 9012, 2030, 2031, 2032, 2033, 3005, 3006, 3007];
+    for (int id in ids) {
+        hoverOne(window, id);
+    }
+}
+
+// Writes the manifest that asks for Common Controls 6 and activates it for this thread, before any
+// control exists. The activation is never undone.
+enableVisualStyles() -> bool {
+    byte[] buffer = new byte[520];
+    uint count = GetTempPathA(520, buffer);
+    if (count == 0 || count > 500) {
+        return false;
+    }
+    byte[] used = new byte[count as int];
+    for (int i = 0; i < count as int; i++) {
+        used[i] = buffer[i];
+    }
+    string file = string.fromBytesLossy(used) + "deck-controller-settings.manifest";
+    string text = "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n"
+        + "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>\n"
+        + "<dependency><dependentAssembly>"
+        + "<assemblyIdentity type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' "
+        + "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'/>"
+        + "</dependentAssembly></dependency>\n</assembly>\n";
+    try Path.fromNative(file, Platform.Windows).writeTextAtomic(text);
+    ActCtx context = {size: ActCtx.byteSize, source: file};
+    long handle = CreateActCtxA(context);
+    if (handle == -1) {
+        return false;
+    }
+    long cookie = 0;
+    return ActivateActCtx(handle, out cookie) != 0;
+} catch (FileSystemError failure) {
+    return false;
+}
+
+// True when Windows is set to dark app mode (AppsUseLightTheme is 0).
+systemIsDark() -> bool {
+    uint data = 1;
+    uint size = 4;
+    int result = RegGetValueA(0x80000001L, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                              "AppsUseLightTheme", 0x10, 0, out data, out size);
+    return result == 0 && data == 0;
+}
+
+run(Path directory, int startPage) -> int {
+    SetProcessDpiAwarenessContext(-4);
+    bool styled = enableVisualStyles();
+    int dpi = GetDpiForSystem() as int;
+    if (dpi < 96) {
+        dpi = 96;
+    }
+    bool dark = systemIsDark();
+    if (dark) {
+        // uxtheme ordinal 135 is SetPreferredAppMode(AllowDark); without it the dark control themes are ignored.
+        let allowDark = GetProcAddress(LoadLibraryA("uxtheme.dll"), 135);
+        if (allowDark != null) {
+            allowDark(1, 0);
+        }
+    }
+
+    JsonObject config = new JsonObject();
+    JsonObject deck = new JsonObject();
+    config = try store.loadObject(directory.join("config.json"));
+    deck = try store.loadObject(directory.join("deck.json"));
+    State state = new State(config, deck, directory);
+
+    CommonControls controls = {classes: 0x40FF};
+    controls.size = CommonControls.byteSize;
+    InitCommonControlsEx(controls);
+
+    long instance = GetModuleHandleA(0);
+    WndClass cls = {size: WndClass.byteSize, proc: wndProc, instance: instance, cursor: LoadCursorA(0, 32512),
+                    background: CreateSolidBrush(backgroundColour(dark)), className: "DeckControllerSettings"};
+    RegisterClassExA(cls);
+    Rect frame = {right: px(600, dpi), bottom: px(520, dpi)};
+    AdjustWindowRectExForDpi(out frame, 0x02CA0000, 0, 0, dpi as uint);
+    int width = frame.right - frame.left;
+    int height = frame.bottom - frame.top;
+    int left = (GetSystemMetrics(0) - width) / 2;
+    int top = (GetSystemMetrics(1) - height) / 2;
+    HWND? window = CreateWindowExA(0, "DeckControllerSettings", "Deck Controller settings", 0x02CA0000, left, top,
+                                   width, height, null, 0, instance, 0);
+    if (window == null) {
+        return 2;
+    }
+    long flags = 0;
+    if (dark) {
+        flags = 1;
+    }
+    SetWindowLongPtrA(window, -21, flags);
+    int immersive = 0;
+    if (dark) {
+        immersive = 1;
+    }
+    DwmSetWindowAttribute(window, 20, out immersive, 4);
+    int backdrop = 2;
+    DwmSetWindowAttribute(window, 38, out backdrop, 4);
+
+    createControls(window, dpi);
+    applyFonts(window, dpi, dark);
+    loadForm(window, state);
+    switchPage(window, state, startPage);
+    status(window, "Editing " + directory.toString());
+    SetTimer(window, 1, 60, 0);
+    ShowWindow(window, 5);
+    UpdateWindow(window);
+
+    Msg msg = {};
+    while (GetMessageA(out msg, null, 0, 0) > 0) {
+        if (msg.message == postedCommand()) {
+            onCommand(window, state, (msg.wparam & 0xFFFF) as int, ((msg.wparam >> 16) & 0xFFFF) as int);
+        } else if (msg.message == postedFormLoaded()) {
+            state.dirty = false;
+        } else if (msg.message == postedCloseRequest()) {
+            requestClose(window, state);
+        } else if (msg.message == 0x0113) {
+            onTimer(window);
+        } else if (IsDialogMessageA(window, msg) == 0) {
+            TranslateMessage(msg);
+            DispatchMessageA(msg);
+        }
+    }
+    return 0;
+} catch (FileSystemError failure) {
+    MessageBoxA(null, "Cannot read the settings: " + failure.message, "Deck Controller settings", 0x10);
+    return 1;
+} catch (JsonError failure) {
+    MessageBoxA(null, "A settings file is not valid JSON: " + failure.message + " Nothing was changed.",
+                "Deck Controller settings", 0x10);
+    return 1;
+}
+
+main() -> int {
+    let args = environment.arguments();
+    // An optional second argument picks the page shown first (1 to 3); it exists for screenshots.
+    int page = 1;
+    if (args.length > 1) {
+        page = (parse.parseLong(args[1]) ?? 1) as int;
+        if (page < 1 || page > 3) {
+            page = 1;
+        }
+    }
+    return run(store.folder(args), page);
+}

@@ -1,0 +1,156 @@
+// Reading and writing the two JSON files. Only the keys the window edits are touched; every other
+// key stays in the document and is written back as it was.
+import Environment from @std.environment;
+import Path from @std.fs;
+import Platform from @std.platform;
+import FileSystemError from @std.fs.error;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonError from @std.json;
+import JsonNumber from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+
+// The folder holding config.json and deck.json: the one named on the command line, otherwise the
+// same folder the daemon uses, `%APPDATA%\deck-controller`.
+export folder(string[] args) -> Path {
+    if (args.length > 0 && !args[0].isEmpty()) {
+        return Path.fromNative(args[0], Platform.Windows);
+    }
+    let variables = Environment.current();
+    string? roaming = variables.get("APPDATA");
+    if (roaming != null && !roaming.isEmpty()) {
+        return Path.fromNative(roaming, Platform.Windows).join("deck-controller");
+    }
+    return Path(".");
+}
+
+// The document in `file`, or an empty one when the file does not exist yet. A file that exists but
+// is not a JSON object is an error, so it is never overwritten by accident.
+export loadObject(Path file) -> JsonObject throws FileSystemError, JsonError {
+    if (!file.exists()) {
+        return new JsonObject();
+    }
+    JsonObject? object = (try Json.parse(try file.readText())).asObject();
+    if (object == null) {
+        throw new JsonError("the file must hold a JSON object", 0, 1, 1);
+    }
+    return object;
+}
+
+export saveObject(Path file, JsonObject document) throws FileSystemError {
+    Path? directory = file.parent();
+    if (directory != null) {
+        try directory.createDirectories();
+    }
+    try file.writeTextAtomic(document.toString("  ") + "\n");
+}
+
+section(JsonObject document, string name) -> JsonObject {
+    JsonObject? existing = document.get(name)?.asObject();
+    if (existing != null) {
+        return existing;
+    }
+    JsonObject made = new JsonObject();
+    document.set(name, made);
+    return made;
+}
+
+export getText(JsonObject document, string where, string key, string fallback) -> string {
+    return document.get(where)?.asObject()?.get(key)?.asString() ?? fallback;
+}
+
+export setText(JsonObject document, string where, string key, string value) {
+    section(document, where).set(key, new JsonString(value));
+}
+
+// A number key shown as text; a missing or non-number key shows `fallback`.
+export getNumberText(JsonObject document, string where, string key, string fallback) -> string {
+    long? found = document.get(where)?.asObject()?.get(key)?.asLong();
+    if (found == null) {
+        return fallback;
+    }
+    return "{found}";
+}
+
+export setNumber(JsonObject document, string where, string key, long value) {
+    section(document, where).set(key, JsonNumber.of(value));
+}
+
+export defaultFader(int index) -> string {
+    if (index == 0) {
+        return "255,0,30";
+    } else if (index == 1) {
+        return "255,119,0";
+    } else if (index == 2) {
+        return "0,255,17";
+    }
+    return "119,0,255";
+}
+
+// Channel `channel` (0 red, 1 green, 2 blue) of fader `index`'s colour, or `fallback` when the
+// file has none.
+export faderChannel(JsonObject document, int index, int channel, int fallback) -> int {
+    JsonArray? listed = document.get("leds")?.asObject()?.get("faderColours")?.asArray();
+    if (listed == null || index >= listed.length()) {
+        return fallback;
+    }
+    JsonArray? values = listed.get(index).asArray();
+    if (values == null || channel >= values.length()) {
+        return fallback;
+    }
+    long? found = values.get(channel).asLong();
+    if (found == null) {
+        return fallback;
+    }
+    return found as int;
+}
+
+// Writes the colour of fader `index`, growing `leds.faderColours` to four entries first.
+export setFaderColour(JsonObject document, int index, int red, int green, int blue) {
+    JsonObject leds = section(document, "leds");
+    JsonArray? existing = leds.get("faderColours")?.asArray();
+    JsonArray listed = existing ?? new JsonArray();
+    if (existing == null) {
+        leds.set("faderColours", listed);
+    }
+    while (listed.length() < 4) {
+        listed.push(new JsonArray());
+    }
+    JsonArray triple = new JsonArray();
+    triple.push(JsonNumber.of(red as long));
+    triple.push(JsonNumber.of(green as long));
+    triple.push(JsonNumber.of(blue as long));
+    listed.set(index, triple);
+}
+
+export getMode(JsonObject document, int index) -> string {
+    JsonArray? listed = document.get("encoderModes")?.asArray();
+    if (listed == null || index >= listed.length()) {
+        return "absolute";
+    }
+    return listed.get(index).asString() ?? "absolute";
+}
+
+export setMode(JsonObject document, int index, string mode) {
+    JsonArray? existing = document.get("encoderModes")?.asArray();
+    JsonArray listed = existing ?? new JsonArray();
+    if (existing == null) {
+        document.set("encoderModes", listed);
+    }
+    while (listed.length() < 4) {
+        listed.push(new JsonString("absolute"));
+    }
+    listed.set(index, new JsonString(mode));
+}
+
+// The mappings array of the document, created when absent.
+export mappings(JsonObject document) -> JsonArray {
+    JsonArray? existing = document.get("mappings")?.asArray();
+    if (existing != null) {
+        return existing;
+    }
+    JsonArray made = new JsonArray();
+    document.set("mappings", made);
+    return made;
+}

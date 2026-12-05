@@ -1,0 +1,110 @@
+import @std.testing;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonError from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+import mapping;
+import Mapping from mapping;
+import rules;
+
+parseObject(string text) -> JsonObject {
+    return (try Json.parse(text)).asObject() ?? new JsonObject();
+} catch (JsonError problem) {
+    return new JsonObject();
+}
+
+test "a button mapping is shown as one line" {
+    let object = parseObject("\{\"control\":\"button1\",\"gesture\":\"press\",\"action\":\"discord.toggleMute\"}");
+    try testing.assertEqual(mapping.describe(mapping.fromJson(object)), "button1 press -> discord.toggleMute");
+}
+
+test "targets are shown in brackets" {
+    let object = parseObject("\{\"control\":\"fader2\",\"action\":\"app.volume\",\"targets\":[\"steam.exe\",\"cs2.exe\"]}");
+    try testing.assertEqual(mapping.describe(mapping.fromJson(object)), "fader2 -> app.volume [steam.exe, cs2.exe]");
+}
+
+test "an older encoder control reads as a button and is written back as one" {
+    let object = parseObject("\{\"control\":\"encoder3\",\"gesture\":\"longPress\",\"action\":\"discord.toggleDeafen\"}");
+    Mapping read = mapping.fromJson(object);
+    try testing.assertEqual(read.control, "button3");
+    JsonObject written = mapping.toJson(read, object);
+    try testing.assertEqual(written.get("control")?.asString() ?? "", "button3");
+}
+
+test "targets are split on commas and trimmed" {
+    string[] names = mapping.splitTargets(" a.exe ,, b.exe,");
+    try testing.assertEqual(names.length, 2);
+    try testing.assertEqual(names[0], "a.exe");
+    try testing.assertEqual(names[1], "b.exe");
+}
+
+test "a fader only offers the volume action" {
+    string[] actions = mapping.actionsFor("fader1");
+    try testing.assertEqual(actions.length, 1);
+    try testing.assertEqual(actions[0], "app.volume");
+    try testing.assertEqual(mapping.actionsFor("button2").length, 4);
+}
+
+test "validation accepts good mappings" {
+    Mapping a = {control: "button1", gesture: "press", action: "leds.toggle", targets: ""};
+    Mapping b = {control: "fader1", gesture: "", action: "app.volume", targets: "x.exe"};
+    try testing.assertEqual(mapping.validate(a), "");
+    try testing.assertEqual(mapping.validate(b), "");
+}
+
+test "validation refuses bad mappings" {
+    Mapping noTarget = {control: "button2", gesture: "press", action: "app.toggleMute", targets: " , "};
+    Mapping wrongKind = {control: "fader1", gesture: "", action: "leds.toggle", targets: ""};
+    Mapping faderGesture = {control: "fader1", gesture: "press", action: "app.volume", targets: "x.exe"};
+    Mapping noGesture = {control: "button1", gesture: "", action: "leds.toggle", targets: ""};
+    Mapping noControl = {control: "", gesture: "", action: "", targets: ""};
+    try testing.assertTrue(!mapping.validate(noTarget).isEmpty());
+    try testing.assertTrue(!mapping.validate(wrongKind).isEmpty());
+    try testing.assertTrue(!mapping.validate(faderGesture).isEmpty());
+    try testing.assertTrue(!mapping.validate(noGesture).isEmpty());
+    try testing.assertTrue(!mapping.validate(noControl).isEmpty());
+}
+
+test "an edit keeps keys it does not know and drops stale ones" {
+    JsonArray list = new JsonArray();
+    list.push(parseObject("\{\"control\":\"button1\",\"gesture\":\"press\",\"action\":\"app.toggleMute\",\"targets\":[\"a.exe\"],\"note\":\"mine\"}"));
+    Mapping edited = {control: "button1", gesture: "press", action: "leds.toggle", targets: ""};
+    mapping.applyEdit(list, 0, edited);
+    JsonObject object = list.get(0).asObject() ?? new JsonObject();
+    try testing.assertEqual(object.get("action")?.asString() ?? "", "leds.toggle");
+    try testing.assertEqual(object.get("note")?.asString() ?? "", "mine");
+    try testing.assertTrue(!object.contains("targets"));
+}
+
+test "an edit past the end appends and remove deletes" {
+    JsonArray list = new JsonArray();
+    Mapping fader = {control: "fader3", gesture: "", action: "app.volume", targets: "a.exe"};
+    mapping.applyEdit(list, -1, fader);
+    try testing.assertEqual(list.length(), 1);
+    JsonObject object = list.get(0).asObject() ?? new JsonObject();
+    try testing.assertTrue(!object.contains("gesture"));
+    string[] shown = mapping.lines(list);
+    try testing.assertEqual(shown[0], "fader3 -> app.volume [a.exe]");
+    mapping.removeAt(list, 0);
+    try testing.assertEqual(list.length(), 0);
+}
+
+test "port, channel and mode checks" {
+    try testing.assertEqual(rules.checkPort("1883"), "");
+    try testing.assertTrue(!rules.checkPort("0").isEmpty());
+    try testing.assertTrue(!rules.checkPort("65536").isEmpty());
+    try testing.assertTrue(!rules.checkPort("abc").isEmpty());
+    try testing.assertEqual(rules.checkChannel("Red", "255"), "");
+    try testing.assertTrue(!rules.checkChannel("Red", "256").isEmpty());
+    try testing.assertTrue(!rules.checkChannel("Red", "-1").isEmpty());
+    try testing.assertEqual(rules.checkMode("binOffset"), "");
+    try testing.assertTrue(!rules.checkMode("relative").isEmpty());
+}
+
+test "a colour survives the COLORREF round trip" {
+    uint ref = rules.colourRef(255, 119, 17);
+    try testing.assertEqual(rules.redOf(ref), 255);
+    try testing.assertEqual(rules.greenOf(ref), 119);
+    try testing.assertEqual(rules.blueOf(ref), 17);
+}

@@ -1,0 +1,61 @@
+// Validation of the plain fields, as pure functions that return empty text when the value is fine.
+import @std.text.parse;
+
+export modeNames() -> string[] {
+    return ["absolute", "binOffset", "twosComplement"];
+}
+
+// A port number, 1 to 65535.
+export checkPort(string text) -> string {
+    long? port = parse.parseLong(text.trim());
+    if (port == null || port < 1 || port > 65535) {
+        return "MQTT port must be a number from 1 to 65535.";
+    }
+    return "";
+}
+
+// One colour channel, 0 to 255; `name` says which, for the message.
+export checkChannel(string name, string text) -> string {
+    long? value = parse.parseLong(text.trim());
+    if (value == null || value < 0 || value > 255) {
+        return name + " must be a number from 0 to 255.";
+    }
+    return "";
+}
+
+export checkMode(string mode) -> string {
+    for (string known in modeNames()) {
+        if (known == mode) {
+            return "";
+        }
+    }
+    return "Encoder mode must be absolute, binOffset or twosComplement.";
+}
+
+// Index of `mode` in the list, or 0 for one that is not known.
+export modeIndex(string mode) -> int {
+    string[] names = modeNames();
+    for (int i = 0; i < names.length; i++) {
+        if (names[i] == mode) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+// The Windows COLORREF for a colour, 0x00BBGGRR.
+export colourRef(int red, int green, int blue) -> uint {
+    return (red as uint) | ((green as uint) << 8) | ((blue as uint) << 16);
+}
+
+export redOf(uint colour) -> int {
+    return (colour & 255) as int;
+}
+
+export greenOf(uint colour) -> int {
+    return ((colour >> 8) & 255) as int;
+}
+
+export blueOf(uint colour) -> int {
+    return ((colour >> 16) & 255) as int;
+}

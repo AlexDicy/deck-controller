@@ -1,0 +1,42 @@
+import @std.testing;
+import Json from @std.json;
+import JsonError from @std.json;
+import JsonObject from @std.json;
+import store;
+
+parseObject(string text) -> JsonObject {
+    return (try Json.parse(text)).asObject() ?? new JsonObject();
+} catch (JsonError problem) {
+    return new JsonObject();
+}
+
+test "an edited key changes and the others, tokens included, stay" {
+    let document = parseObject("\{\"discord\":\{\"clientId\":\"1\",\"accessToken\":\"tok\",\"refreshToken\":\"ref\"},\"mqtt\":\{\"port\":1883,\"tls\":true}}");
+    store.setText(document, "discord", "clientId", "2");
+    store.setNumber(document, "mqtt", "port", 8883);
+    try testing.assertEqual(store.getText(document, "discord", "clientId", ""), "2");
+    try testing.assertEqual(store.getText(document, "discord", "accessToken", ""), "tok");
+    try testing.assertEqual(store.getText(document, "discord", "refreshToken", ""), "ref");
+    try testing.assertEqual(store.getNumberText(document, "mqtt", "port", "?"), "8883");
+    try testing.assertEqual(document.get("mqtt")?.asObject()?.get("tls")?.asBool() ?? false, true);
+}
+
+test "a missing section is created by a write and read back with a fallback before" {
+    let document = new JsonObject();
+    try testing.assertEqual(store.getText(document, "mqtt", "host", "none"), "none");
+    store.setText(document, "mqtt", "host", "broker");
+    try testing.assertEqual(store.getText(document, "mqtt", "host", "none"), "broker");
+}
+
+test "fader colours and modes are written into place" {
+    let document = parseObject("\{\"leds\":\{\"stateElement\":0},\"extra\":1}");
+    store.setFaderColour(document, 2, 1, 2, 3);
+    try testing.assertEqual(store.faderChannel(document, 2, 0, 9), 1);
+    try testing.assertEqual(store.faderChannel(document, 2, 2, 9), 3);
+    try testing.assertEqual(store.faderChannel(document, 0, 0, 9), 9);
+    store.setMode(document, 1, "twosComplement");
+    try testing.assertEqual(store.getMode(document, 1), "twosComplement");
+    try testing.assertEqual(store.getMode(document, 3), "absolute");
+    try testing.assertEqual(document.get("extra")?.asLong() ?? 0, 1);
+    try testing.assertEqual(document.get("leds")?.asObject()?.get("stateElement")?.asLong() ?? 9, 0);
+}

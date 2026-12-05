@@ -1,0 +1,188 @@
+// The gesture-to-action mappings in deck.json, as pure functions: a mapping object is read into a
+// plain value, shown as one line, checked, and written back without losing keys it does not know.
+// Nothing here touches a window or a file, so all of it is unit-tested.
+import List from @std.collections.list;
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+
+// One mapping as the window edits it. `gesture` is empty for a fader, and `targets` is the text the
+// user types: executable names separated by commas.
+export struct Mapping {
+    export const string control;
+    export const string gesture;
+    export const string action;
+    export const string targets;
+}
+
+export controlNames() -> string[] {
+    return ["button1", "button2", "button3", "button4", "fader1", "fader2", "fader3", "fader4"];
+}
+
+export gestureNames() -> string[] {
+    return ["press", "longPress"];
+}
+
+export isFader(string control) -> bool {
+    return control.startsWith("fader");
+}
+
+// The actions that make sense for the control: faders set a volume, buttons do the rest.
+export actionsFor(string control) -> string[] {
+    if (isFader(control)) {
+        return ["app.volume"];
+    }
+    return ["discord.toggleMute", "discord.toggleDeafen", "app.toggleMute", "leds.toggle"];
+}
+
+export needsTargets(string action) -> bool {
+    return action == "app.volume" || action == "app.toggleMute";
+}
+
+// An older file calls the first four controls "encoder1".."encoder4"; they are the buttons.
+export normaliseControl(string control) -> string {
+    if (control.startsWith("encoder")) {
+        return "button" + control.substring(7);
+    }
+    return control;
+}
+
+// The executable names in a comma-separated text, trimmed, with empty entries dropped.
+export splitTargets(string text) -> string[] {
+    let found = new List<string>();
+    for (string part in text.split(",")) {
+        string name = part.trim();
+        if (!name.isEmpty()) {
+            found.push(name);
+        }
+    }
+    return found.toArray();
+}
+
+export joinTargets(string[] names) -> string {
+    return string.joined(names, ", ");
+}
+
+// Reads a mapping object. A missing key becomes empty text, so a half-written entry still shows.
+export fromJson(JsonObject object) -> Mapping {
+    string control = normaliseControl(object.get("control")?.asString() ?? "");
+    string gesture = object.get("gesture")?.asString() ?? "";
+    string action = object.get("action")?.asString() ?? "";
+    string targets = "";
+    JsonArray? listed = object.get("targets")?.asArray();
+    if (listed != null) {
+        let names = new List<string>();
+        for (let item in listed) {
+            string? name = item.asString();
+            if (name != null) {
+                names.push(name);
+            }
+        }
+        targets = joinTargets(names.toArray());
+    }
+    if (isFader(control)) {
+        gesture = "";
+    }
+    return {control: control, gesture: gesture, action: action, targets: targets};
+}
+
+// The one-line form shown in the list: `button1 press -> discord.toggleMute`, with the targets in
+// brackets when there are any.
+export describe(Mapping mapping) -> string {
+    string line = mapping.control;
+    if (!mapping.gesture.isEmpty()) {
+        line = line + " " + mapping.gesture;
+    }
+    line = line + " -> " + mapping.action;
+    string[] names = splitTargets(mapping.targets);
+    if (names.length > 0) {
+        line = line + " [" + joinTargets(names) + "]";
+    }
+    return line;
+}
+
+contains(string[] values, string wanted) -> bool {
+    for (string value in values) {
+        if (value == wanted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Empty text when the mapping is usable, otherwise what is wrong with it.
+export validate(Mapping mapping) -> string {
+    if (!contains(controlNames(), mapping.control)) {
+        return "Mapping: choose a control.";
+    }
+    if (isFader(mapping.control)) {
+        if (!mapping.gesture.isEmpty()) {
+            return "Mapping: a fader has no gesture.";
+        }
+    } else if (!contains(gestureNames(), mapping.gesture)) {
+        return "Mapping: choose press or longPress.";
+    }
+    if (!contains(actionsFor(mapping.control), mapping.action)) {
+        return "Mapping: " + mapping.action + " cannot be used on " + mapping.control + ".";
+    }
+    if (needsTargets(mapping.action) && splitTargets(mapping.targets).length == 0) {
+        return "Mapping: " + mapping.action + " needs at least one executable name.";
+    }
+    return "";
+}
+
+// The object for a mapping. When `original` is given its other keys are kept; only the keys the
+// window edits are replaced.
+export toJson(Mapping mapping, JsonObject? original) -> JsonObject {
+    JsonObject object = original ?? new JsonObject();
+    object.set("control", new JsonString(mapping.control));
+    if (isFader(mapping.control)) {
+        object.remove("gesture");
+    } else {
+        object.set("gesture", new JsonString(mapping.gesture));
+    }
+    object.set("action", new JsonString(mapping.action));
+    if (needsTargets(mapping.action)) {
+        JsonArray names = new JsonArray();
+        for (string name in splitTargets(mapping.targets)) {
+            names.push(new JsonString(name));
+        }
+        object.set("targets", names);
+    } else {
+        object.remove("targets");
+    }
+    return object;
+}
+
+// Replaces the mapping at `index`, or appends when `index` is negative or past the end. The entry
+// being replaced keeps its unknown keys.
+export applyEdit(JsonArray list, long index, Mapping mapping) {
+    if (index >= 0 && index < list.length()) {
+        JsonObject? existing = list.get(index).asObject();
+        list.set(index, toJson(mapping, existing));
+        return;
+    }
+    list.push(toJson(mapping, null));
+}
+
+// Removes the mapping at `index` when there is one.
+export removeAt(JsonArray list, long index) {
+    if (index >= 0 && index < list.length()) {
+        list.removeAt(index);
+    }
+}
+
+// The list lines for every entry; an entry that is not an object is shown as such.
+export lines(JsonArray list) -> string[] {
+    let found = new List<string>();
+    for (let item in list) {
+        JsonObject? object = item.asObject();
+        if (object == null) {
+            found.push("(not an object)");
+        } else {
+            found.push(describe(fromJson(object)));
+        }
+    }
+    return found.toArray();
+}
