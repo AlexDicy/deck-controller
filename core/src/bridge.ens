@@ -306,8 +306,14 @@ openDiscordSession(string clientId, string token) -> HANDLE? {
         return null;
     }
     HANDLE pipe = opened;
-    discordRoundTrip(pipe, discord.handshake(clientId), 100);
-    string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 60);
+    // A pipe that does not answer the handshake is not Discord, or not ready yet; waiting on it would
+    // stop the deck from being served meanwhile.
+    string? greeted = discordRoundTrip(pipe, discord.handshake(clientId), 30);
+    if (greeted == null) {
+        CloseHandle(pipe);
+        return null;
+    }
+    string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 30);
     if (discord.eventOf(auth ?? "") == "ERROR") {
         log("discord: the token was refused: {auth ?? ""}");
         CloseHandle(pipe);
@@ -316,7 +322,7 @@ openDiscordSession(string clientId, string token) -> HANDLE? {
     // Without this subscription Discord never volunteers a change, so a keyboard mute would be
     // invisible to Home Assistant.
     string? subscribed = discordRoundTrip(pipe,
-        discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 60);
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 30);
     log("discord: subscribed, event '{discord.eventOf(subscribed ?? "")}'");
     return pipe;
 }
@@ -646,6 +652,7 @@ daemonLoop(Config settings) -> int {
         log("mqtt: connected, discovery published, listening on {base}/+/set");
 
         bool discordLogged = false;
+        int discordFailures = 0;
         ulong now = GetTickCount64();
         ulong nextPing = now + 20000;
         ulong nextDiscord = now;
@@ -729,6 +736,8 @@ daemonLoop(Config settings) -> int {
                 nextDiscord = now + 5000;
                 HANDLE? session = openDiscordSession(clientId, token);
                 if (session == null) {
+                    discordFailures = discordFailures < 11 ? discordFailures + 1 : discordFailures;
+                    nextDiscord = now + 5000 * (discordFailures as ulong);
                     if (!discordLogged) {
                         log("discord: not running or not accepting, trying again every 5s");
                         discordLogged = true;
@@ -1015,7 +1024,8 @@ daemonLoop(Config settings) -> int {
                     log("discord: the pipe closed");
                     CloseHandle(watched);
                     pipe = null;
-                    nextDiscord = now + 5000;
+                    discordFailures = discordFailures < 11 ? discordFailures + 1 : discordFailures;
+                    nextDiscord = now + 5000 * (discordFailures as ulong);
                 } else if (available > 0) {
                     byte[] reply = new byte[8192];
                     uint read = 0;
@@ -1027,6 +1037,7 @@ daemonLoop(Config settings) -> int {
                             break;
                         }
                         string event = discord.eventOf(message.payload);
+                        discordFailures = 0;
                         if (!event.isEmpty()) {
                             log("discord in: '{event}'");
                         }
