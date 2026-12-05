@@ -381,6 +381,8 @@ export runDaemon() -> int {
     int[] controllers = layout.controllers();
     LedDeck leds = ledDeck();
     int[] places = positions.load(8);
+    string[] encoderModes = [layout.encoderMode(0), layout.encoderMode(1), layout.encoderMode(2),
+        layout.encoderMode(3)];
     ulong nextSave = 0;
     bool placesChanged = false;
     let ef44 = new Ef44(settings.midiInPort(), settings.midiOutPort());
@@ -391,8 +393,8 @@ export runDaemon() -> int {
         return 1;
     }
 
-    int brightness = 100;
-    bool ledsOn = true;
+    int brightness = positions.setting("brightness", 100);
+    bool ledsOn = positions.setting("ledsOn", 1) == 1;
     bool muted = false;
     bool deafened = false;
     List<long> seen = new List<long>();
@@ -457,6 +459,10 @@ export runDaemon() -> int {
                 ha.numberConfig("Encoder {i}", "ef44_" + encoderId, base, encoderId, 0, 127, 1, "box",
                     device), true);
             send(sock, encoderPacket, encoderPacket.length as int, 0);
+            string stepId = "encoder{i}_step";
+            byte[] stepPacket = mqtt.publishText(ha.discoveryTopic(prefix, "sensor", node, stepId),
+                ha.stepSensorConfig("Encoder {i} step", "ef44_" + stepId, base, stepId, device), true);
+            send(sock, stepPacket, stepPacket.length as int, 0);
             string buttonId = "button{i}";
             byte[] buttonPacket = mqtt.publishText(
                 ha.discoveryTopic(prefix, "event", node, buttonId),
@@ -572,6 +578,7 @@ export runDaemon() -> int {
                         long? percent = parse.parseLong(payload);
                         if (percent != null) {
                             brightness = percent as int;
+                            positions.remember("brightness", brightness);
                             syncLevels(leds, places, brightness);
                             if (ledsOn) {
                                 ef44.send(leds.restore());
@@ -582,6 +589,7 @@ export runDaemon() -> int {
                         }
                     } else if (topic == ledTopic) {
                         ledsOn = payload == "ON";
+                        positions.remember("ledsOn", ledsOn ? 1 : 0);
                         syncLevels(leds, places, brightness);
                         ef44.send(ledsOn ? leds.restore() : leds.blank());
                         if (ledsOn) {
@@ -598,6 +606,7 @@ export runDaemon() -> int {
             // Whatever the deck sent. Controls are published once per turn with their latest value,
             // so a fader swept quickly does not flood the broker.
             int[] latest = new int[8];
+            int[] steps = new int[4];
             for (int i = 0; i < 8; i++) {
                 latest[i] = -1;
             }
@@ -616,7 +625,12 @@ export runDaemon() -> int {
                         continue;
                     }
                     if (kind == 11) {
-                        latest[i] = parts.data2 as int;
+                        if (i < 4 && encoderModes[i] != "absolute") {
+                            // Turns add up within one pass, so a fast turn is not read as one step.
+                            steps[i] = steps[i] + midi.relativeStep(parts.data2 as int, encoderModes[i]);
+                        } else {
+                            latest[i] = parts.data2 as int;
+                        }
                     } else if ((kind == 9 || kind == 8) && i < 4) {
                         string buttonTopic = ha.stateTopic(base, "button{i + 1}");
                         bool down = kind == 9 && parts.data2 > 0;
@@ -679,6 +693,22 @@ export runDaemon() -> int {
                     }
                     ef44.send([led.controlMessage(layout.channel(), controllers[i], level)]);
                 }
+            }
+            // An encoder in a relative mode reports how far it turned. That goes out as it is, for an
+            // automation to apply to whatever it controls, and also as a running position kept between
+            // 0 and 127, so the encoder's own entity still means something.
+            for (int i = 0; i < 4; i++) {
+                if (steps[i] == 0) {
+                    continue;
+                }
+                int total = (places[i] < 0 ? 0 : places[i]) + steps[i];
+                total = total < 0 ? 0 : (total > 127 ? 127 : total);
+                places[i] = total;
+                placesChanged = true;
+                byte[] turnPacket = mqtt.publishText(ha.stateTopic(base, "encoder{i + 1}_step"),
+                    steps[i].toString(), false);
+                send(sock, turnPacket, turnPacket.length as int, 0);
+                publishNumber(sock, ha.stateTopic(base, "encoder{i + 1}"), total);
             }
             if (placesChanged && now >= nextSave) {
                 positions.save(places);

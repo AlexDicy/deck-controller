@@ -18,3 +18,10 @@ test "a deck file without fader colours falls back to the defaults" {
     let layout = new Deck(new JsonObject());
     try testing.assertEqual(layout.faderColour(1).red, 255);
 }
+
+test "encoders default to absolute" {
+    let layout = new Deck(Deck.defaultDocument());
+    try testing.assertEqual(layout.encoderMode(0), "absolute");
+    let empty = new Deck(new JsonObject());
+    try testing.assertEqual(empty.encoderMode(3), "absolute");
+}

@@ -114,6 +114,16 @@ export final class Deck {
         return this.document.get("mappings")?.asArray() ?? new JsonArray();
     }
 
+    // How encoder `index`, 0 to 3, reports its turning: "absolute" for its position, or one of the
+    // relative modes in `midi.relativeStep`, which must match the Encoder Mode set in the profile.
+    export encoderMode(int index) -> string {
+        JsonArray? listed = this.document.get("encoderModes")?.asArray();
+        if (listed == null || index >= listed.length()) {
+            return "absolute";
+        }
+        return listed.get(index).asString() ?? "absolute";
+    }
+
     // The colour of fader `index`, 0 to 3, from `leds.faderColours` or the default when it is missing.
     export faderColour(int index) -> Rgb {
         Rgb fallback = defaultFaderColour(index);
@@ -172,6 +182,12 @@ export final class Deck {
         }
         leds.set("faderColours", faders);
         document.set("leds", leds);
+
+        JsonArray modes = new JsonArray();
+        for (int index in [0, 1, 2, 3]) {
+            modes.push(new JsonString("absolute"));
+        }
+        document.set("encoderModes", modes);
 
         JsonArray mappings = new JsonArray();
         JsonObject press = new JsonObject();

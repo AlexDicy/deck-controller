@@ -42,3 +42,17 @@ export channelOf(byte status) -> int {
 export kindOf(byte status) -> int {
     return ((status >> 4) & 0x0F) as int;
 }
+
+// How far an encoder in a relative mode turned, from the value it sent: positive clockwise, negative
+// counterclockwise, and larger the faster it was turned. "binOffset" centres on 64, so 65 is one
+// click clockwise and 63 one click counterclockwise. "twosComplement" counts 1 to 63 clockwise and
+// 127 down to 65 counterclockwise. Any other mode is not relative and gives 0.
+export relativeStep(int value, string mode) -> int {
+    if (mode == "binOffset") {
+        return value - 64;
+    }
+    if (mode == "twosComplement") {
+        return value < 64 ? value : value - 128;
+    }
+    return 0;
+}

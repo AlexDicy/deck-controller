@@ -28,3 +28,21 @@ test "decode splits the channel and the kind" {
     try testing.assertEqual(midi.channelOf(parts.status), 9);
     try testing.assertEqual(midi.kindOf(parts.status), 9);
 }
+
+test "a binary offset encoder steps by its distance from 64" {
+    try testing.assertEqual(midi.relativeStep(65, "binOffset"), 1);
+    try testing.assertEqual(midi.relativeStep(63, "binOffset"), -1);
+    try testing.assertEqual(midi.relativeStep(64, "binOffset"), 0);
+    try testing.assertEqual(midi.relativeStep(70, "binOffset"), 6);
+}
+
+test "a two's complement encoder counts up from 1 clockwise and down from 127 counterclockwise" {
+    try testing.assertEqual(midi.relativeStep(1, "twosComplement"), 1);
+    try testing.assertEqual(midi.relativeStep(127, "twosComplement"), -1);
+    try testing.assertEqual(midi.relativeStep(63, "twosComplement"), 63);
+    try testing.assertEqual(midi.relativeStep(65, "twosComplement"), -63);
+}
+
+test "an absolute encoder has no step" {
+    try testing.assertEqual(midi.relativeStep(80, "absolute"), 0);
+}

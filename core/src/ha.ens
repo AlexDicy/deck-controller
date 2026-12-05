@@ -115,6 +115,20 @@ export sensorConfig(string name, string uniqueId, string base, string objectId,
     return config.toString();
 }
 
+// A `sensor` for a turn of an encoder: each message is a signed step, and the same step twice in a
+// row is still a new reading, so every click reaches an automation.
+export stepSensorConfig(string name, string uniqueId, string base, string objectId,
+                        JsonObject device) -> string {
+    JsonObject config = new JsonObject();
+    config.set("name", new JsonString(name));
+    config.set("unique_id", new JsonString(uniqueId));
+    config.set("state_topic", new JsonString(stateTopic(base, objectId)));
+    config.set("force_update", new JsonBool(true));
+    availability(config, base);
+    config.set("device", device);
+    return config.toString();
+}
+
 // The payload that marks the deck offline, published on a clean shutdown.
 export offlinePayload() -> string {
     return "offline";
