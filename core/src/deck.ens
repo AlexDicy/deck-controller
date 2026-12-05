@@ -34,14 +34,14 @@ triple(int red, int green, int blue) -> JsonArray {
 export final class Deck {
     JsonObject document;
 
-    public constructor(this.document);
+    export constructor(this.document);
 
     leds() -> JsonObject? {
         return this.document.get("leds")?.asObject();
     }
 
     // The MIDI channel the panel listens on.
-    public channel() -> int {
+    export channel() -> int {
         long? found = this.document.get("midi")?.asObject()?.get("channel")?.asLong();
         if (found == null) {
             return 0;
@@ -50,7 +50,7 @@ export final class Deck {
     }
 
     // Which controller each element's LED answers intensity on, in element order.
-    public controllers() -> int[] {
+    export controllers() -> int[] {
         JsonArray? listed = this.leds()?.get("intensityControllers")?.asArray();
         if (listed == null || listed.length() == 0) {
             return [32, 33, 34, 35, 36, 37, 38, 39];
@@ -66,7 +66,7 @@ export final class Deck {
     }
 
     // The intensity controller for `element`, or -1 when the layout names none there.
-    public controllerFor(int element) -> int {
+    export controllerFor(int element) -> int {
         int[] list = this.controllers();
         if (element < 0 || element >= list.length) {
             return -1;
@@ -75,7 +75,7 @@ export final class Deck {
     }
 
     // The element whose LED reports Discord's state.
-    public stateElement() -> int {
+    export stateElement() -> int {
         long? found = this.leds()?.get("stateElement")?.asLong();
         if (found == null) {
             return 0;
@@ -83,21 +83,21 @@ export final class Deck {
         return found as int;
     }
 
-    public liveColour() -> Rgb {
+    export liveColour() -> Rgb {
         return this.colourAt("live", led.liveColour());
     }
 
-    public mutedColour() -> Rgb {
+    export mutedColour() -> Rgb {
         return this.colourAt("muted", led.mutedColour());
     }
 
-    public deafenedColour() -> Rgb {
+    export deafenedColour() -> Rgb {
         return this.colourAt("deafened", led.deafenedColour());
     }
 
     // The gesture-to-action list, as written. Nothing reads it until MIDI input lands, but it is
     // carried so the settings window has somewhere to edit it.
-    public mappings() -> JsonArray {
+    export mappings() -> JsonArray {
         return this.document.get("mappings")?.asArray() ?? new JsonArray();
     }
 
@@ -113,7 +113,7 @@ export final class Deck {
     }
 
     // Every key is present in a fresh file, so it can be edited by hand or by the settings window.
-    public static defaultDocument() -> JsonObject {
+    export static defaultDocument() -> JsonObject {
         JsonObject document = new JsonObject();
         document.set("version", JsonNumber.of(1));
 
@@ -152,7 +152,7 @@ export final class Deck {
         return document;
     }
 
-    public static load(Path file) -> Deck throws FileSystemError, JsonError {
+    export static load(Path file) -> Deck throws FileSystemError, JsonError {
         JsonObject? object = (try Json.parse(try file.readText())).asObject();
         if (object == null) {
             throw new JsonError("the deck file must hold a JSON object", 0, 1, 1);
@@ -160,7 +160,7 @@ export final class Deck {
         return new Deck(object);
     }
 
-    public save(Path file) throws FileSystemError {
+    export save(Path file) throws FileSystemError {
         Path? directory = file.parent();
         if (directory != null) {
             try directory.createDirectories();
@@ -172,7 +172,7 @@ export final class Deck {
 // The deck, read from disk. A missing file is written from the defaults first, so the program always
 // starts with a complete layout, and a file that cannot be read falls back to the defaults for this
 // run only.
-public loadOrCreateDeck() -> Deck {
+export loadOrCreateDeck() -> Deck {
     Path file = deckFile();
     if (!file.exists()) {
         let fresh = new Deck(Deck.defaultDocument());

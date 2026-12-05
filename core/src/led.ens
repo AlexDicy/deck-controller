@@ -71,7 +71,7 @@ export final class LedDeck {
     int[] controllers;
     int[] levels;
 
-    public constructor(this.channel, this.controllers) {
+    export constructor(this.channel, this.controllers) {
         this.levels = new int[this.controllers.length];
         for (long i = 0; i < this.levels.length; i++) {
             this.levels[i] = 100;
@@ -79,12 +79,12 @@ export final class LedDeck {
     }
 
     // What each element was last set to.
-    public currentLevels() -> int[] {
+    export currentLevels() -> int[] {
         return this.levels;
     }
 
     // The messages that set every LED to `percent`, remembering it as the level to restore.
-    public setAll(int percent) -> uint[] {
+    export setAll(int percent) -> uint[] {
         let messages = new List<uint>();
         for (long i = 0; i < this.controllers.length; i++) {
             this.levels[i] = percent;
@@ -94,7 +94,7 @@ export final class LedDeck {
     }
 
     // The messages that set one element, remembering it.
-    public setOne(long index, int percent) -> uint[] {
+    export setOne(long index, int percent) -> uint[] {
         let messages = new List<uint>();
         if (index >= 0 && index < this.controllers.length) {
             this.levels[index] = percent;
@@ -104,7 +104,7 @@ export final class LedDeck {
     }
 
     // The messages that turn every LED off, leaving the remembered levels alone.
-    public blank() -> uint[] {
+    export blank() -> uint[] {
         let messages = new List<uint>();
         for (long i = 0; i < this.controllers.length; i++) {
             messages.push(controlMessage(this.channel, this.controllers[i], 0));
@@ -113,7 +113,7 @@ export final class LedDeck {
     }
 
     // The messages that put every LED back to the level it held, undoing a blank.
-    public restore() -> uint[] {
+    export restore() -> uint[] {
         let messages = new List<uint>();
         for (long i = 0; i < this.controllers.length; i++) {
             messages.push(controlMessage(this.channel, this.controllers[i], this.levels[i]));

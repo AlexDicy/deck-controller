@@ -45,7 +45,13 @@ Two marshalling facts learned the hard way:
 - An integer literal does not adapt to a `uint` parameter across the FFI boundary; a value past
   `int` range needs an explicit cast (`0xC0000000L as uint`).
 
-## Blocker: a C callback cannot receive an Ens function
+## Blocker (resolved in Ens 0.19): a C callback cannot receive an Ens function
+
+> Fixed by Ens #331: a function value passed directly to an `external` function now crosses as a
+> callable thunk (a capturing one is refused with a diagnostic), and #346 adds C structs with function
+> fields. The text below is the original finding. Remaining work: MIDI input through a callback on the
+> real EF44, and the native window.
+
 
 `EnumWindows(callback, 0)` compiles but **crashes at run time**, for a capturing lambda and for a
 capture-free one alike. The cause is in the toolchain, not the probe:

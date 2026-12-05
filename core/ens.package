@@ -1,0 +1,13 @@
+package deck.core {
+    ens "0.19";
+    version "0.1.0";
+
+    native libc system;
+    native winmm;
+    native ws2_32;
+    native wininet;
+    native ole32;
+    native mixer {
+        windows "tools/mixer";
+    }
+}

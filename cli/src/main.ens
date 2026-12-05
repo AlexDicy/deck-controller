@@ -1,0 +1,832 @@
+// The command line: configuration, probes and one-shot commands over the same library the GUI uses.
+import @std.environment;
+import StringBuilder from @std.text.stringbuilder;
+import Atomic from @std.tasks;
+import List from @std.collections.list;
+import @deck.core.config;
+import @deck.core.midi;
+import @deck.core.led;
+import LedDeck from @deck.core.led;
+import Rgb from @deck.core.led;
+import @deck.core.deck;
+import @deck.core.mqtt;
+import @deck.core.mixer;
+import Session from @deck.core.mixer;
+import @deck.core.volume;
+import @deck.core.ha;
+import @std.text.parse;
+import @deck.core.discord;
+import Opcode from @deck.core.discord;
+import Message from @deck.core.discord;
+import @deck.core.http;
+import HttpError from @deck.core.http;
+import FileSystemError from @std.fs.error;
+import Metadata from @std.fs.metadata;
+import IoError from @std.io.streams;
+import ProcessError from @std.process;
+import @std.process;
+import JsonObject from @std.json;
+import Json from @std.json;
+import JsonError from @std.json;
+import JsonBool from @std.json;
+import Frame from @deck.core.mqtt;
+import PacketKind from @deck.core.mqtt;
+import ConnectResult from @deck.core.mqtt;
+import Path from @std.fs;
+import @deck.core.bridge;
+
+
+external type HMIDIOUT;
+external type HWND;
+external type HANDLE;
+
+external from winmm {
+    midiInGetNumDevs() -> uint;
+    midiOutGetNumDevs() -> uint;
+    midiOutGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiInGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiOutOpen(out HMIDIOUT? handle, uint id, ulong callback, ulong instance, uint flags) -> uint;
+    midiOutShortMsg(HMIDIOUT handle, uint message) -> uint;
+    midiOutPrepareHeader(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutLongMsg(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutUnprepareHeader(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutClose(HMIDIOUT handle) -> uint;
+}
+
+external from user32 {
+    EnumWindows((shared (HWND, long) -> int) proc, long param) -> int;
+}
+
+external from libc {
+    CreateFileA(string name, uint access, uint share, HANDLE? security, uint disposition,
+                uint flags, HANDLE? templateFile) -> HANDLE;
+    ReadFile(HANDLE handle, byte[] buffer, uint length, out uint read, HANDLE? overlapped) -> int;
+    WriteFile(HANDLE handle, byte[] buffer, uint length, out uint written, HANDLE? overlapped) -> int;
+    PeekNamedPipe(HANDLE handle, long buffer, uint size, long read, out uint available,
+                  long left) -> int;
+    Sleep(uint milliseconds);
+    GetLastError() -> uint;
+    SetLastError(uint code);
+    CloseHandle(HANDLE handle) -> int;
+    malloc(long size) -> long;
+    free(long block);
+    memcpy(long destination, byte[] source, long count) -> long;
+}
+
+external from ws2_32 {
+    WSAStartup(ushort version, byte[] data) -> int;
+    WSAGetLastError() -> int;
+    socket(int family, int type, int protocol) -> long;
+    bind(long sock, byte[] name, int nameLength) -> int;
+    listen(long sock, int backlog) -> int;
+    accept(long sock, long address, long length) -> long;
+    connect(long sock, byte[] name, int nameLength) -> int;
+    WSAConnectByNameA(long sock, string node, string service, long localLength, long localAddress,
+                      long remoteLength, long remoteAddress, long timeout, long reserved) -> int;
+    send(long sock, byte[] buffer, int length, int flags) -> int;
+    recv(long sock, byte[] buffer, int length, int flags) -> int;
+    setsockopt(long sock, int level, int option, byte[] value, int length) -> int;
+    closesocket(long sock) -> int;
+    WSACleanup() -> int;
+}
+
+// Configuration
+
+showConfigPath() {
+    print(config.configFile().toString());
+}
+
+showConfig() {
+    let settings = config.loadOrCreate();
+    print(settings.documentObject().toString("  "));
+}
+
+initConfig() {
+    let settings = config.loadOrCreate();
+    print("configuration: {config.configFile().toString()}");
+    print("device: {settings.deviceName()}");
+    print("mqtt host: '{settings.mqttHost()}' (fill this in)");
+    print("discord client id set: {!settings.discordClientId().isEmpty()}");
+}
+
+// Probes
+
+probeMidi() {
+    uint outs = midiOutGetNumDevs();
+    print("MIDI OUT devices: {outs}");
+    for (uint i = 0; i < outs; i++) {
+        byte[] caps = new byte[256];
+        uint result = midiOutGetDevCapsW(i, caps, 256);
+        print("  out {i}: result={result} name='{devName(caps)}'");
+    }
+    uint ins = midiInGetNumDevs();
+    print("MIDI IN devices: {ins}");
+    for (uint i = 0; i < ins; i++) {
+        byte[] caps = new byte[256];
+        uint result = midiInGetDevCapsW(i, caps, 256);
+        print("  in  {i}: result={result} name='{devName(caps)}'");
+    }
+}
+
+devName(byte[] caps) -> string {
+    let builder = new StringBuilder();
+    long at = 8;
+    while (at + 1 < caps.length) {
+        byte low = caps[at];
+        byte high = caps[at + 1];
+        if (low == 0 && high == 0) {
+            break;
+        }
+        builder.append(low as char);
+        at += 2;
+    }
+    return builder.toString();
+}
+
+// Capture-free lambda as a C callback.
+probeCallbackFree() {
+    int ok = EnumWindows((window, param) -> 1, 0);
+    print("capture-free: EnumWindows returned {ok}");
+}
+
+probePipes() {
+    for (uint i = 0; i < 10; i++) {
+        string path = "\\\\.\\pipe\\discord-ipc-{i}";
+        SetLastError(0);
+        HANDLE handle = CreateFileA(path, 0xC0000000L as uint, 0, null, 3, 0, null);
+        uint error = GetLastError();
+        print("  discord-ipc-{i}: lastError={error}");
+        if (error == 0) {
+            CloseHandle(handle);
+        }
+    }
+}
+
+probeSocket() {
+    byte[] data = new byte[512];
+    int started = WSAStartup(514, data);
+    print("WSAStartup={started}");
+    long sock = socket(2, 1, 0);
+    print("socket={sock}");
+    if (sock == -1) {
+        print("socket error {WSAGetLastError()}");
+        WSACleanup();
+        return;
+    }
+    byte[] address = new byte[16];
+    address[0] = 2;
+    address[1] = 0;
+    address[2] = 0;
+    address[3] = 80;
+    address[4] = 1;
+    address[5] = 1;
+    address[6] = 1;
+    address[7] = 1;
+    int connected = connect(sock, address, 16);
+    print("connect={connected} (0 is success), err={WSAGetLastError()}");
+    closesocket(sock);
+    WSACleanup();
+}
+
+probeOpenOut() {
+    HMIDIOUT? handle = null;
+    uint result = midiOutOpen(out handle, 1, 0, 0, 0);
+    print("midiOutOpen(1) result={result} handle={handle != null}");
+    if (handle != null) {
+        uint message = (0x90 | (60 << 8) | (100 << 16)) as uint;
+        print("note on result={midiOutShortMsg(handle, message)}");
+        print("midiOutClose result={midiOutClose(handle)}");
+    }
+}
+
+// Writes `value` as eight little-endian bytes at `offset`.
+putPointer(byte[] buffer, long offset, long value) {
+    for (long i = 0; i < 8; i++) {
+        buffer[offset + i] = ((value >> (8 * i)) & 0xFF) as byte;
+    }
+}
+
+// Writes `value` as four little-endian bytes at `offset`.
+putUint(byte[] buffer, long offset, long value) {
+    for (long i = 0; i < 4; i++) {
+        buffer[offset + i] = ((value >> (8 * i)) & 0xFF) as byte;
+    }
+}
+
+// Can a SysEx message be sent? It needs a MIDIHDR whose lpData points at a data buffer, so the
+// pointer is obtained from malloc (declared as a long) and packed into the header by hand.
+probeSysex() {
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    print("midiOutOpen(1) = {opened}");
+    if (handle == null) {
+        return;
+    }
+    byte[] payload = [0xF0, 0x7D, 0x01, 0x02, 0xF7, 0];
+    long data = malloc(64);
+    memcpy(data, payload, 6);
+    print("data buffer at {data}");
+    byte[] header = new byte[120];
+    putPointer(header, 0, data);
+    putUint(header, 8, 6);
+    uint prepared = midiOutPrepareHeader(handle, header, 120);
+    print("midiOutPrepareHeader(120) = {prepared}");
+    uint sent = midiOutLongMsg(handle, header, 120);
+    print("midiOutLongMsg = {sent}");
+    print("midiOutUnprepareHeader = {midiOutUnprepareHeader(handle, header, 120)}");
+    free(data);
+    print("midiOutClose = {midiOutClose(handle)}");
+}
+
+// A sockaddr_in for 127.0.0.1 on `port`, sixteen bytes.
+loopback(int port) -> byte[] {
+    byte[] address = new byte[16];
+    address[0] = 2;
+    address[1] = 0;
+    address[2] = ((port >> 8) & 0xFF) as byte;
+    address[3] = (port & 0xFF) as byte;
+    address[4] = 127;
+    address[5] = 0;
+    address[6] = 0;
+    address[7] = 1;
+    return address;
+}
+
+// Drives the MQTT packets over a real loopback connection against a stub broker, so the encoder,
+// the parser and the socket layer are all exercised together with nothing outside this machine.
+mqttSelfTest() -> int {
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long listener = socket(2, 1, 0);
+    byte[] address = loopback(18830);
+    int bound = bind(listener, address, 16);
+    int listening = listen(listener, 1);
+    long client = socket(2, 1, 0);
+    int connected = connect(client, address, 16);
+    long broker = accept(listener, 0, 0);
+    print("listener={listener} bind={bound} listen={listening}");
+    print("client={client} connect={connected} broker={broker}");
+    if (connected != 0 || broker == -1) {
+        print("loopback failed, err={WSAGetLastError()}");
+        closesocket(client);
+        closesocket(listener);
+        WSACleanup();
+        return 1;
+    }
+
+    let fromClient = new byte[1024];
+    let fromBroker = new byte[1024];
+    int failures = 0;
+
+    // 1. CONNECT, answered by a CONNACK that accepts.
+    byte[] connectPacket = mqtt.connect("ef44-deck", "", "", 30);
+    send(client, connectPacket, connectPacket.length as int, 0);
+    long connectSize = recv(broker, fromClient, 1024, 0) as long;
+    if (connectSize < 2 || fromClient[0] != (0x10 as byte)) {
+        failures = failures + 1;
+        print("FAIL: the broker did not read a CONNECT");
+    } else {
+        print("ok: CONNECT, {connectSize} bytes");
+    }
+    byte[] connack = [0x20, 0x02, 0x00, 0x00];
+    send(broker, connack, 4, 0);
+    long connackSize = recv(client, fromBroker, 1024, 0) as long;
+    Frame? accepted = mqtt.readFrame(fromBroker, connackSize);
+    if (accepted == null || !mqtt.isKind(accepted, PacketKind.ConnAck)
+            || mqtt.connectResult(accepted) != ConnectResult.Accepted) {
+        failures = failures + 1;
+        print("FAIL: no accepting CONNACK");
+    } else {
+        print("ok: CONNACK accepted");
+    }
+
+    // 2. The Home Assistant discovery payload, retained, which is what has to arrive first.
+    string payload = ha.numberConfig("Encoder 1", "ef44_encoder1", "ef44", "encoder1",
+        0, 127, 1, "slider", ha.deviceBlock("EF44", "ef44"));
+    string topic = ha.discoveryTopic("homeassistant", "number", "ef44", "encoder1");
+    byte[] discovery = mqtt.publishText(topic, payload, true);
+    send(client, discovery, discovery.length as int, 0);
+    long discoverySize = recv(broker, fromClient, 1024, 0) as long;
+    Frame? announced = mqtt.readFrame(fromClient, discoverySize);
+    if (discoverySize < 3 || (fromClient[0] & 0x0F) != (0x01 as byte) || announced == null
+            || mqtt.readString(announced.body, 0) != topic) {
+        failures = failures + 1;
+        print("FAIL: the discovery payload did not arrive intact");
+    } else {
+        print("ok: retained discovery PUBLISH, {discoverySize} bytes");
+    }
+
+    // 3. PINGREQ, answered by a PINGRESP.
+    byte[] ping = mqtt.pingRequest();
+    send(client, ping, 2, 0);
+    long pingSize = recv(broker, fromClient, 1024, 0) as long;
+    byte[] pingresp = [0xD0, 0x00];
+    send(broker, pingresp, 2, 0);
+    long pongSize = recv(client, fromBroker, 1024, 0) as long;
+    Frame? pong = mqtt.readFrame(fromBroker, pongSize);
+    if (pingSize != 2 || pong == null || !mqtt.isKind(pong, PacketKind.PingResp)) {
+        failures = failures + 1;
+        print("FAIL: keep-alive round trip");
+    } else {
+        print("ok: PINGREQ then PINGRESP");
+    }
+
+    // 4. DISCONNECT.
+    byte[] goodbye = mqtt.disconnect();
+    send(client, goodbye, 2, 0);
+    long goodbyeSize = recv(broker, fromClient, 1024, 0) as long;
+    if (goodbyeSize != 2 || fromClient[0] != (0xE0 as byte)) {
+        failures = failures + 1;
+        print("FAIL: DISCONNECT");
+    } else {
+        print("ok: DISCONNECT");
+    }
+
+    closesocket(client);
+    closesocket(broker);
+    closesocket(listener);
+    WSACleanup();
+    print("mqtt loopback self-test: {failures} failure(s)");
+    return failures;
+}
+
+// A real broker over the internet, so the packets are exercised against something that is not our
+// own stub. Port 1883 of test.mosquitto.org is its open anonymous listener. The name is resolved
+// and the connection made by WSAConnectByNameA, since a hostent cannot be walked through the FFI.
+mqttLiveTest() -> int {
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long sock = socket(2, 1, 0);
+    int connected = WSAConnectByNameA(sock, "test.mosquitto.org", "1883", 0, 0, 0, 0, 0, 0);
+    print("WSAConnectByNameA(test.mosquitto.org:1883) = {connected} (nonzero is success)");
+    if (connected == 0) {
+        print("could not reach the broker, err={WSAGetLastError()}");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    let incoming = new byte[4096];
+    int failures = 0;
+
+    // 1. CONNECT, and the broker's answer.
+    byte[] hello = mqtt.connect("ef44-deck-selftest", "", "", 30);
+    send(sock, hello, hello.length as int, 0);
+    long first = recv(sock, incoming, 4096, 0) as long;
+    Frame? connack = mqtt.readFrame(incoming, first);
+    if (connack == null || !mqtt.isKind(connack, PacketKind.ConnAck)
+            || mqtt.connectResult(connack) != ConnectResult.Accepted) {
+        failures = failures + 1;
+        print("FAIL: the broker did not accept the connection");
+    } else {
+        print("ok: the broker accepted the connection");
+    }
+
+    // 2. SUBSCRIBE, and its acknowledgement.
+    string topic = "deckcontroller/selftest/roundtrip";
+    byte[] sub = mqtt.subscribe(1, topic);
+    send(sock, sub, sub.length as int, 0);
+    long subackSize = recv(sock, incoming, 4096, 0) as long;
+    Frame? suback = mqtt.readFrame(incoming, subackSize);
+    if (suback == null || !mqtt.isKind(suback, PacketKind.SubAck)
+            || suback.body.length < 3 || suback.body[2] != (0x00 as byte)) {
+        failures = failures + 1;
+        print("FAIL: no SUBACK at quality of service zero");
+    } else {
+        print("ok: SUBACK at quality of service zero");
+    }
+
+    // 3. PUBLISH, then the same message coming back from the broker.
+    byte[] publishPacket = mqtt.publishText(topic, "hello", false);
+    send(sock, publishPacket, publishPacket.length as int, 0);
+    long deliveredSize = recv(sock, incoming, 4096, 0) as long;
+    Frame? delivered = mqtt.readFrame(incoming, deliveredSize);
+    if (delivered == null || !mqtt.isKind(delivered, PacketKind.Publish)
+            || mqtt.readString(delivered.body, 0) != topic) {
+        failures = failures + 1;
+        print("FAIL: the published message did not come back");
+    } else {
+        print("ok: the published message came back from the broker");
+    }
+
+    // 4. PINGREQ, and its answer.
+    byte[] ping = mqtt.pingRequest();
+    send(sock, ping, 2, 0);
+    long pongSize = recv(sock, incoming, 4096, 0) as long;
+    Frame? pong = mqtt.readFrame(incoming, pongSize);
+    if (pong == null || !mqtt.isKind(pong, PacketKind.PingResp)) {
+        failures = failures + 1;
+        print("FAIL: no PINGRESP");
+    } else {
+        print("ok: PINGRESP");
+    }
+
+    byte[] goodbye = mqtt.disconnect();
+    send(sock, goodbye, 2, 0);
+    closesocket(sock);
+    WSACleanup();
+    print("mqtt live self-test: {failures} failure(s)");
+    return failures;
+}
+
+// Publishes every discovery payload to the broker named in the configuration, then reads one back,
+// so the whole path is proved: our bytes, the broker, and the topic Home Assistant watches.
+haPublish() -> int {
+    let settings = config.loadOrCreate();
+    string host = settings.mqttHost();
+    if (host.isEmpty()) {
+        print("no mqtt.host in the configuration");
+        return 1;
+    }
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long sock = socket(2, 1, 0);
+    string service = settings.mqttPort().toString();
+    int connected = WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0);
+    print("connecting to {host}:{service} = {connected} (nonzero is success)");
+    if (connected == 0) {
+        print("could not reach the broker, err={WSAGetLastError()}");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    // A two second receive timeout, so a reply that never comes ends instead of hanging.
+    byte[] timeout = new byte[4];
+    timeout[0] = 0xD0;
+    timeout[1] = 0x07;
+    setsockopt(sock, 0xFFFF, 0x1006, timeout, 4);
+
+    let incoming = new byte[8192];
+    int failures = 0;
+
+    byte[] hello = mqtt.connect(settings.mqttClientId(), settings.mqttUsername(),
+        settings.mqttPassword(), settings.mqttKeepAliveSeconds() as long);
+    send(sock, hello, hello.length as int, 0);
+    long first = recv(sock, incoming, 8192, 0) as long;
+    Frame? connack = mqtt.readFrame(incoming, first);
+    if (connack == null || !mqtt.isKind(connack, PacketKind.ConnAck)) {
+        print("FAIL: no CONNACK came back");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    ConnectResult result = mqtt.connectResult(connack);
+    if (result != ConnectResult.Accepted) {
+        print("FAIL: the broker refused the connection, code {(result as int)}");
+        print("  (4 is a bad username or password, 5 is not authorised)");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    print("ok: connected, and the broker accepted the credentials");
+
+    string prefix = settings.mqttDiscoveryPrefix();
+    string base = settings.mqttBaseTopic();
+    string node = "ef44";
+    JsonObject device = ha.deviceBlock(settings.deviceName(), node);
+    int published = 0;
+
+    // Four faders and four encoders, each a number. An encoder is endless, so what is published is
+    // a running total the host keeps. The four encoder pushes are events, and a fifth number is the
+    // LED brightness.
+    for (int i = 1; i <= 4; i++) {
+        string id = "fader{i}";
+        string topic = ha.discoveryTopic(prefix, "number", node, id);
+        byte[] packet = mqtt.publishText(topic, ha.numberConfig("Fader {i}", "ef44_" + id, base,
+            id, 0, 127, 1, "slider", device), true);
+        send(sock, packet, packet.length as int, 0);
+        published = published + 1;
+    }
+    for (int i = 1; i <= 4; i++) {
+        string id = "encoder{i}";
+        string topic = ha.discoveryTopic(prefix, "number", node, id);
+        byte[] packet = mqtt.publishText(topic, ha.numberConfig("Encoder {i}", "ef44_" + id, base,
+            id, 0, 127, 1, "box", device), true);
+        send(sock, packet, packet.length as int, 0);
+        published = published + 1;
+    }
+    for (int i = 1; i <= 4; i++) {
+        string id = "button{i}";
+        string topic = ha.discoveryTopic(prefix, "event", node, id);
+        byte[] packet = mqtt.publishText(topic, ha.eventConfig("Button {i}", "ef44_" + id, base,
+            id, ["press", "release"], device), true);
+        send(sock, packet, packet.length as int, 0);
+        published = published + 1;
+    }
+    string brightnessTopic = ha.discoveryTopic(prefix, "number", node, "brightness");
+    byte[] brightnessPacket = mqtt.publishText(brightnessTopic, ha.numberConfig("LED brightness",
+        "ef44_brightness", base, "brightness", 0, 100, 1, "slider", device), true);
+    send(sock, brightnessPacket, brightnessPacket.length as int, 0);
+    published = published + 1;
+    print("published {published} retained discovery payloads");
+
+    byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
+    send(sock, online, online.length as int, 0);
+    print("published 'online' on {ha.availabilityTopic(base)}");
+
+    // Now read one back off the broker, which is the half that proves it was kept.
+    string want = ha.discoveryTopic(prefix, "number", node, "fader1");
+    byte[] sub = mqtt.subscribe(1, want);
+    send(sock, sub, sub.length as int, 0);
+    bool sawSubAck = false;
+    bool sawRetained = false;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        byte[] buffer = new byte[8192];
+        int got = recv(sock, buffer, 8192, 0);
+        if (got <= 0) {
+            break;
+        }
+        for (Frame frame in bridge.framesIn(buffer, got as long)) {
+            if (mqtt.isKind(frame, PacketKind.SubAck)) {
+                sawSubAck = true;
+            }
+            if (mqtt.isKind(frame, PacketKind.Publish) && mqtt.readString(frame.body, 0) == want) {
+                sawRetained = true;
+            }
+        }
+        if (sawSubAck && sawRetained) {
+            break;
+        }
+    }
+    if (!sawSubAck) {
+        failures = failures + 1;
+        print("FAIL: no SUBACK");
+    }
+    if (!sawRetained) {
+        failures = failures + 1;
+        print("FAIL: the retained discovery payload did not come back");
+    }
+    if (sawSubAck && sawRetained) {
+        print("ok: the retained payload came back, so Home Assistant will have read it");
+    }
+
+    byte[] goodbye = mqtt.disconnect();
+    send(sock, goodbye, 2, 0);
+    closesocket(sock);
+    WSACleanup();
+    print("home assistant publish: {failures} failure(s)");
+    return failures;
+}
+
+// Proves HTTPS works from Ens by posting to Discord's token endpoint. A request the server rejects
+// still proves the transport, so a placeholder secret is enough to test the plumbing with.
+discordToken() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    bool placeholder = secret.isEmpty();
+    if (placeholder) {
+        secret = "placeholder-not-a-real-secret";
+    }
+    string howSecret = placeholder ? "a placeholder" : "the configured one";
+    print("posting to https://discord.com/api/oauth2/token with {howSecret}");
+
+    string body = http.field("client_id", clientId) + "&" + http.field("client_secret", secret)
+        + "&" + http.field("grant_type", "authorization_code") + "&" + http.field("code", "none");
+    string response = try http.postForm("discord.com", 443, "/api/oauth2/token", body);
+    print("response: {response}");
+    string reported = discord.tokenErrorOf(response);
+    if (!reported.isEmpty()) {
+        print("the server reported: {reported}");
+    }
+    return 0;
+} catch (HttpError problem) {
+    print("HTTPS failed: {problem.message}");
+    return 1;
+}
+
+// Sweeps the LED intensity of one control up and down, so the panel can be watched. This is the only
+// way to verify the profile's receive side: the host's bytes either reach the element or they do not.
+// The default controller is 32, which is what the first encoder registers as "Auto".
+ledSweep() -> int {
+    let settings = config.loadOrCreate();
+    let args = environment.arguments();
+    long controller = 32;
+    if (args.length > 1) {
+        long? given = parse.parseLong(args[1]);
+        if (given != null) {
+            controller = given;
+        }
+    }
+    int channel = settings.deviceChannel();
+    print("sweeping controller {controller} on channel {channel}");
+
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    for (let percent in [0, 20, 40, 60, 80, 100, 80, 60, 40, 20, 0]) {
+        uint message = midi.controlChange(channel, controller as int, (percent * 127) / 100);
+        uint sent = midiOutShortMsg(handle, message);
+        print("  {percent}% -> midiOutShortMsg = {sent}");
+        Sleep(700);
+    }
+    print("midiOutClose = {midiOutClose(handle)}");
+    return 0;
+}
+
+// Lights one controller at a time, so the real element-to-controller mapping can be read off the
+// panel instead of assumed.
+ledScan() -> int {
+    let settings = config.loadOrCreate();
+    int channel = settings.deviceChannel();
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    for (int controller = 28; controller <= 44; controller++) {
+        print("controller {controller} at full");
+        midiOutShortMsg(handle, led.controlMessage(channel, controller, 100));
+        Sleep(1200);
+        midiOutShortMsg(handle, led.controlMessage(channel, controller, 0));
+        Sleep(200);
+    }
+    midiOutClose(handle);
+    return 0;
+}
+
+// Sets one controller's LED and leaves it there, so the change can be seen without racing a sweep.
+ledSet() -> int {
+    let settings = config.loadOrCreate();
+    let args = environment.arguments();
+    if (args.length < 3) {
+        print("usage: led-set <controller> <percent>");
+        return 1;
+    }
+    long? controllerValue = parse.parseLong(args[1]);
+    long? percentValue = parse.parseLong(args[2]);
+    if (controllerValue == null || percentValue == null) {
+        print("usage: led-set <controller> <percent>");
+        return 1;
+    }
+    int controller = controllerValue as int;
+    int percent = percentValue as int;
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    uint message = led.controlMessage(settings.deviceChannel(), controller, percent);
+    uint sent = midiOutShortMsg(handle, message);
+    print("controller {controller} -> {percent}% (midiOutShortMsg = {sent})");
+    Sleep(300);
+    midiOutClose(handle);
+    return 0;
+}
+
+// Registers, removes or reports the logon task. It runs tools/autostart.ps1 beside the executable, so
+// the task definition has one home rather than being repeated here.
+autostart() -> int {
+    let args = environment.arguments();
+    if (args.length < 2 || (args[1] != "install" && args[1] != "remove" && args[1] != "status")) {
+        print("usage: autostart <install|remove|status>");
+        return 1;
+    }
+    Path? here = environment.executablePath();
+    Path? folder = null;
+    if (here != null) {
+        folder = here.parent();
+    }
+    if (folder == null) {
+        print("could not tell where this executable is");
+        return 1;
+    }
+    Path script = folder.join("tools").join("autostart.ps1");
+    if (!script.exists()) {
+        print("no task script at {script}");
+        return 1;
+    }
+    string option = "-Status";
+    if (args[1] == "install") {
+        option = "-Install";
+    } else if (args[1] == "remove") {
+        option = "-Uninstall";
+    }
+    let result = try process.run(Path("powershell"),
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), option],
+        captureOutput: true);
+    string printed = result.stdout.trim();
+    if (!printed.isEmpty()) {
+        print(printed);
+    }
+    if (!result.status.succeeded()) {
+        eprint("the task script failed");
+        return 1;
+    }
+    return 0;
+} catch (ProcessError problem) {
+    eprint("could not run PowerShell: {problem.message}");
+    return 1;
+}
+
+// Lists every audio session, so a mapping can be written against the names Windows really reports.
+mixList() -> int {
+    let found = mixer.sessions();
+    if (found.length == 0) {
+        print("no audio sessions, or they could not be read");
+        return 1;
+    }
+    print("{found.length} session(s):");
+    for (Session session in found) {
+        print("  {session.name}  pid {session.pid}  {session.percent}%  muted={session.muted}");
+    }
+    return 0;
+}
+
+// Sets the level of every session belonging to one executable.
+mixSet() -> int {
+    let args = environment.arguments();
+    if (args.length < 3) {
+        print("usage: mix-set <executable> <percent>");
+        return 1;
+    }
+    long? percent = parse.parseLong(args[2]);
+    if (percent == null) {
+        print("usage: mix-set <executable> <percent>");
+        return 1;
+    }
+    int changed = mixer.setVolume(args[1], percent as int);
+    if (changed < 0) {
+        print("could not read the audio sessions");
+        return 1;
+    }
+    volume.rememberLevel(args[1], percent as int);
+    print("{changed} session(s) matching '{args[1]}' set to {percent}%, and the level is remembered");
+    return 0;
+}
+
+// Mutes or unmutes every session belonging to one executable.
+mixMute() -> int {
+    let args = environment.arguments();
+    if (args.length < 3) {
+        print("usage: mix-mute <executable> <0|1>");
+        return 1;
+    }
+    long? mute = parse.parseLong(args[2]);
+    if (mute == null) {
+        print("usage: mix-mute <executable> <0|1>");
+        return 1;
+    }
+    int changed = mixer.setMute(args[1], mute != 0);
+    if (changed < 0) {
+        print("could not read the audio sessions");
+        return 1;
+    }
+    print("{changed} session(s) matching '{args[1]}' set to muted={mute != 0}");
+    return 0;
+}
+
+main() -> int {
+    let args = environment.arguments();
+    string which = args.length > 0 ? args[0] : "config-path";
+    int result = 0;
+    switch (which) {
+        "config-path" -> showConfigPath(),
+        "config-show" -> showConfig(),
+        "init-config" -> initConfig(),
+        "midi" -> probeMidi(),
+        "cbfree" -> probeCallbackFree(),
+        "pipes" -> probePipes(),
+        "sock" -> probeSocket(),
+        "open" -> probeOpenOut(),
+        "sysex" -> probeSysex(),
+        "mqtt-selftest" -> mqttSelfTest(),
+        "mqtt-live" -> mqttLiveTest(),
+        "discord" -> bridge.discordProbe(),
+        "discord-authorize" -> bridge.discordAuthorize(),
+        "ha-publish" -> haPublish(),
+        "discord-token" -> discordToken(),
+        "discord-connect" -> bridge.discordConnect(),
+        "discord-token-shape" -> bridge.discordTokenShape(),
+        "discord-renew" -> bridge.discordRenew(),
+        "discord-ha" -> bridge.discordHa(),
+        "run" -> bridge.runDaemon(),
+        "led-sweep" -> ledSweep(),
+        "led-demo" -> bridge.ledDemo(),
+        "led-scan" -> ledScan(),
+        "led-set" -> ledSet(),
+        "led-rgb" -> bridge.ledRgb(),
+        "autostart" -> result = autostart(),
+        "mix-list" -> result = mixList(),
+        "mix-set" -> result = mixSet(),
+        "mix-mute" -> result = mixMute(),
+        default -> {
+            showConfigPath();
+            probeMidi();
+        },
+    }
+    return result;
+}

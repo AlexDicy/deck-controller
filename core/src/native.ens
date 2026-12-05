@@ -1,0 +1,5 @@
+// The opaque handles the library's modules share. They stay inside the library: an external type
+// cannot cross a package boundary, so what the programs call takes and returns plain values.
+public external type HMIDIOUT;
+public external type HWND;
+public external type HANDLE;

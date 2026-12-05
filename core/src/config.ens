@@ -14,7 +14,7 @@ import JsonString from @std.json;
 
 // The directory the configuration lives in: the roaming application-data folder on Windows
 // (`%APPDATA%\deck-controller`), and the XDG configuration folder elsewhere.
-public configDirectory() -> Path {
+export configDirectory() -> Path {
     let variables = Environment.current();
     Platform system = variables.platform();
     if (system == Platform.Windows) {
@@ -32,20 +32,20 @@ public configDirectory() -> Path {
 }
 
 // The configuration file itself.
-public configFile() -> Path {
+export configFile() -> Path {
     return configDirectory().join("config.json");
 }
 
 // The settings, read from one JSON object and written back to it. A key that is missing or has the
 // wrong kind falls back to its default, so a hand-edited file never stops the program, and a key
 // this class does not name stays in the document for a later version to read.
-public final class Config {
+export final class Config {
     JsonObject document;
 
-    public constructor(this.document);
+    export constructor(this.document);
 
     // The whole document, for a caller that wants a key this class does not name.
-    public documentObject() -> JsonObject {
+    export documentObject() -> JsonObject {
         return this.document;
     }
 
@@ -65,7 +65,7 @@ public final class Config {
 
     // Writes a string into a section, creating the section when it is absent. This is for values the
     // program keeps itself, such as a cached access token.
-    public setString(string where, string key, string value) {
+    export setString(string where, string key, string value) {
         this.ensureSection(where).set(key, new JsonString(value));
     }
 
@@ -89,139 +89,139 @@ public final class Config {
 
     // The device the MIDI input is read from, matched against the port names the system reports.
     // An empty name picks the first port whose name contains "Intech".
-    public midiInPort() -> string {
+    export midiInPort() -> string {
         return this.stringAt("midi", "inPort", "Intech Grid MIDI");
     }
 
-    public midiOutPort() -> string {
+    export midiOutPort() -> string {
         return this.stringAt("midi", "outPort", "Intech Grid MIDI");
     }
 
     // The channel the device sends its controls on.
-    public deviceChannel() -> int {
+    export deviceChannel() -> int {
         return this.intAt("midi", "deviceChannel", 0);
     }
 
     // The channel the host sends LED commands and feedback on.
-    public hostChannel() -> int {
+    export hostChannel() -> int {
         return this.intAt("midi", "hostChannel", 15);
     }
 
     // LEDs
 
     // "sysex" for the custom LED message, "cc" for the three-byte control-change fallback.
-    public ledProtocol() -> string {
+    export ledProtocol() -> string {
         return this.stringAt("led", "protocol", "sysex");
     }
 
     // The SysEx manufacturer id the LED message is addressed to (125 is the non-commercial id).
-    public manufacturerId() -> int {
+    export manufacturerId() -> int {
         return this.intAt("led", "manufacturerId", 125);
     }
 
     // The intensity a fully lit LED is given, 0 to 127.
-    public maxBrightness() -> int {
+    export maxBrightness() -> int {
         return this.intAt("led", "maxBrightness", 127);
     }
 
     // Discord
 
-    public discordEnabled() -> bool {
+    export discordEnabled() -> bool {
         return this.boolAt("discord", "enabled", true);
     }
 
     // The application id sent in the IPC handshake. Required for the pipe to accept the connection.
-    public discordClientId() -> string {
+    export discordClientId() -> string {
         return this.stringAt("discord", "clientId", "");
     }
 
     // The application's client secret, used only for the one-off token exchange. An empty value
     // means the RPC commands cannot be authenticated and will answer 4006.
-    public discordClientSecret() -> string {
+    export discordClientSecret() -> string {
         return this.stringAt("discord", "clientSecret", "");
     }
 
     // A cached access token, so the consent and the HTTPS exchange happen once rather than at every
     // start. Empty means none is held yet.
-    public discordAccessToken() -> string {
+    export discordAccessToken() -> string {
         return this.stringAt("discord", "accessToken", "");
     }
 
     // The refresh token Discord issues with every exchange. It renews an access token without
     // asking the user again, which matters because an access token lasts seven days.
-    public discordRefreshToken() -> string {
+    export discordRefreshToken() -> string {
         return this.stringAt("discord", "refreshToken", "");
     }
 
     // How long to wait before re-opening the pipe after it drops.
-    public discordReconnectMillis() -> int {
+    export discordReconnectMillis() -> int {
         return this.intAt("discord", "reconnectMillis", 2000);
     }
 
     // MQTT
 
-    public mqttEnabled() -> bool {
+    export mqttEnabled() -> bool {
         return this.boolAt("mqtt", "enabled", true);
     }
 
-    public mqttHost() -> string {
+    export mqttHost() -> string {
         return this.stringAt("mqtt", "host", "");
     }
 
-    public mqttPort() -> int {
+    export mqttPort() -> int {
         return this.intAt("mqtt", "port", 1883);
     }
 
-    public mqttUsername() -> string {
+    export mqttUsername() -> string {
         return this.stringAt("mqtt", "username", "");
     }
 
-    public mqttPassword() -> string {
+    export mqttPassword() -> string {
         return this.stringAt("mqtt", "password", "");
     }
 
-    public mqttTls() -> bool {
+    export mqttTls() -> bool {
         return this.boolAt("mqtt", "tls", false);
     }
 
-    public mqttClientId() -> string {
+    export mqttClientId() -> string {
         return this.stringAt("mqtt", "clientId", "ef44-deck");
     }
 
     // The topic root Home Assistant watches for discovery payloads; "homeassistant" is its default.
-    public mqttDiscoveryPrefix() -> string {
+    export mqttDiscoveryPrefix() -> string {
         return this.stringAt("mqtt", "discoveryPrefix", "homeassistant");
     }
 
     // The topic root the entities' states are published under.
-    public mqttBaseTopic() -> string {
+    export mqttBaseTopic() -> string {
         return this.stringAt("mqtt", "baseTopic", "ef44");
     }
 
-    public mqttKeepAliveSeconds() -> int {
+    export mqttKeepAliveSeconds() -> int {
         return this.intAt("mqtt", "keepAliveSeconds", 30);
     }
 
     // The device
 
-    public deviceName() -> string {
+    export deviceName() -> string {
         return this.stringAt("device", "name", "EF44");
     }
 
     // The window
 
-    public startMinimized() -> bool {
+    export startMinimized() -> bool {
         return this.boolAt("ui", "startMinimized", true);
     }
 
     // The control-to-action list, as written. The settings window edits this in place.
-    public mappings() -> JsonArray {
+    export mappings() -> JsonArray {
         return this.document.get("mappings")?.asArray() ?? new JsonArray();
     }
 
     // The document a fresh configuration holds: every key is present, with the secrets left empty
     // so they can be filled in by hand or by the settings window.
-    public static defaultDocument() -> JsonObject {
+    export static defaultDocument() -> JsonObject {
         JsonObject document = new JsonObject();
         document.set("version", JsonNumber.of(1));
 
@@ -274,7 +274,7 @@ public final class Config {
 
     // Reads `file`. A missing file, an unreadable one and text that is not JSON are each the
     // caller's to report.
-    public static load(Path file) -> Config throws FileSystemError, JsonError {
+    export static load(Path file) -> Config throws FileSystemError, JsonError {
         let parsed = try Json.parse(try file.readText());
         JsonObject? object = parsed.asObject();
         if (object == null) {
@@ -285,7 +285,7 @@ public final class Config {
 
     // Writes this document to `file`, creating the directory above it, in one atomic step so a
     // reader sees the old file or the new one and never a half-written one.
-    public save(Path file) throws FileSystemError {
+    export save(Path file) throws FileSystemError {
         Path? directory = file.parent();
         if (directory != null) {
             try directory.createDirectories();
@@ -297,7 +297,7 @@ public final class Config {
 // The configuration, read from disk. A missing file is written from the defaults first, so the
 // program always starts with every key present; a file that cannot be read or parsed is reported
 // and the defaults are used for this run only.
-public loadOrCreate() -> Config {
+export loadOrCreate() -> Config {
     Path file = configFile();
     if (!file.exists()) {
         let fresh = new Config(Config.defaultDocument());

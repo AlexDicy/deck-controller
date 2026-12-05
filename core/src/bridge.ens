@@ -1,0 +1,1072 @@
+// The bridge between the EF44, Discord, Home Assistant and the mixer: the daemon loop, and the
+// commands that share its plumbing. Everything the programs built on this library call is exported;
+// handles never appear in an exported signature, because an external type cannot cross a package.
+import @std.environment;
+import StringBuilder from @std.text.stringbuilder;
+import Atomic from @std.tasks;
+import List from @std.collections.list;
+import config;
+import midi;
+import led;
+import LedDeck from led;
+import Rgb from led;
+import deck;
+import mqtt;
+import mixer;
+import Session from mixer;
+import volume;
+import ha;
+import @std.text.parse;
+import discord;
+import Opcode from discord;
+import Message from discord;
+import http;
+import HttpError from http;
+import FileSystemError from @std.fs.error;
+import Metadata from @std.fs.metadata;
+import IoError from @std.io.streams;
+import ProcessError from @std.process;
+import @std.process;
+import JsonObject from @std.json;
+import Json from @std.json;
+import JsonError from @std.json;
+import JsonBool from @std.json;
+import Frame from mqtt;
+import PacketKind from mqtt;
+import ConnectResult from mqtt;
+import Path from @std.fs;
+import native;
+import HMIDIOUT from native;
+import HWND from native;
+import HANDLE from native;
+
+external from winmm {
+    midiInGetNumDevs() -> uint;
+    midiOutGetNumDevs() -> uint;
+    midiOutGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiInGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiOutOpen(out HMIDIOUT? handle, uint id, ulong callback, ulong instance, uint flags) -> uint;
+    midiOutShortMsg(HMIDIOUT handle, uint message) -> uint;
+    midiOutPrepareHeader(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutLongMsg(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutUnprepareHeader(HMIDIOUT handle, byte[] header, uint size) -> uint;
+    midiOutClose(HMIDIOUT handle) -> uint;
+}
+
+
+external from libc {
+    CreateFileA(string name, uint access, uint share, HANDLE? security, uint disposition,
+                uint flags, HANDLE? templateFile) -> HANDLE;
+    ReadFile(HANDLE handle, byte[] buffer, uint length, out uint read, HANDLE? overlapped) -> int;
+    WriteFile(HANDLE handle, byte[] buffer, uint length, out uint written, HANDLE? overlapped) -> int;
+    PeekNamedPipe(HANDLE handle, long buffer, uint size, long read, out uint available,
+                  long left) -> int;
+    Sleep(uint milliseconds);
+    GetLastError() -> uint;
+    SetLastError(uint code);
+    CloseHandle(HANDLE handle) -> int;
+    malloc(long size) -> long;
+    free(long block);
+    memcpy(long destination, byte[] source, long count) -> long;
+}
+
+external from ws2_32 {
+    WSAStartup(ushort version, byte[] data) -> int;
+    WSAGetLastError() -> int;
+    socket(int family, int type, int protocol) -> long;
+    bind(long sock, byte[] name, int nameLength) -> int;
+    listen(long sock, int backlog) -> int;
+    accept(long sock, long address, long length) -> long;
+    connect(long sock, byte[] name, int nameLength) -> int;
+    WSAConnectByNameA(long sock, string node, string service, long localLength, long localAddress,
+                      long remoteLength, long remoteAddress, long timeout, long reserved) -> int;
+    send(long sock, byte[] buffer, int length, int flags) -> int;
+    recv(long sock, byte[] buffer, int length, int flags) -> int;
+    setsockopt(long sock, int level, int option, byte[] value, int length) -> int;
+    closesocket(long sock) -> int;
+    WSACleanup() -> int;
+}
+
+
+// The log is capped at this many bytes.
+export logCapBytes() -> long {
+    return 262144;
+}
+
+// Appends one line to the log beside the configuration, rolling it over once it passes the cap so a
+// daemon that runs for weeks cannot fill the disk. A log that cannot be written never stops the daemon.
+export log(string line) {
+    print(line);
+    let entry = new StringBuilder();
+    entry.append(line);
+    entry.append("\n");
+    Path file = config.configDirectory().join("deck.log");
+    Metadata? before = try file.metadata();
+    if (before != null && before.length > logCapBytes()) {
+        string existing = try file.readText();
+        long keep = 65536;
+        string tail = existing.length > keep ? existing.substring(existing.length - keep) : "";
+        try file.writeTextAtomic("--- log rolled over ---\n" + tail);
+    }
+    let handle = try file.append();
+    try handle.write(entry.toString().toBytes());
+    try handle.flush();
+    try handle.close();
+} catch (FileSystemError problem) {
+} catch (IoError problem) {
+}
+
+// Publishes one switch's state, retained, so Home Assistant keeps it across a restart.
+export publishSwitch(long sock, string topic, bool on) {
+    string payload = on ? "ON" : "OFF";
+    byte[] packet = mqtt.publishText(topic, payload, true);
+    send(sock, packet, packet.length as int, 0);
+}
+
+// Writes a frame and returns the first reply's payload, waiting up to `attempts` fiftieths of a
+// second for it. Polling rather than a blocking read, so a Discord that never answers cannot hang.
+public discordRoundTrip(HANDLE pipe, byte[] request, int attempts) -> string? {
+    uint written = 0;
+    WriteFile(pipe, request, request.length as uint, out written, null);
+    byte[] reply = new byte[8192];
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        uint available = 0;
+        PeekNamedPipe(pipe, 0, 0, 0, out available, 0);
+        if (available > 0) {
+            uint read = 0;
+            ReadFile(pipe, reply, 8192, out read, null);
+            Message? message = discord.readMessage(reply, read as long);
+            if (message == null) {
+                return null;
+            }
+            return message.payload;
+        }
+        Sleep(50);
+    }
+    return null;
+}
+
+// Every complete packet in the first `length` bytes of `data`, in order. One buffer can hold more
+// than one when the broker answers a subscribe with a SUBACK and a retained message back to back.
+export framesIn(byte[] data, long length) -> List<Frame> {
+    let found = new List<Frame>();
+    long offset = 0;
+    while (offset + 2 <= length) {
+        Frame? frame = mqtt.readFrameAt(data, offset, length);
+        if (frame == null) {
+            break;
+        }
+        found.push(frame);
+        offset = offset + frame.size;
+    }
+    return found;
+}
+
+// Opens Discord's IPC pipe, trying discord-ipc-0 through 9. Null when Discord is not running.
+public openDiscordPipe() -> HANDLE? {
+    for (int i = 0; i < 10; i++) {
+        string candidate = "\\\\.\\pipe\\discord-ipc-{i}";
+        SetLastError(0);
+        HANDLE opened = CreateFileA(candidate, 0xC0000000L as uint, 0, null, 3, 0, null);
+        if (GetLastError() == 0) {
+            print("opened {candidate}");
+            return opened;
+        }
+    }
+    return null;
+}
+
+// What the profile's `midi rx` event needs, in the form that worked. The rx event supplies `event`
+// as [channel, command, param1, param2], and the body is used directly — no function wrapper.
+//
+//   dc_rgb = dc_rgb or {}
+//   local cmd, p1, p2 = event[2], event[3], event[4]
+//   if cmd == 176 and p1 >= 60 and p1 <= 83 then
+//     local n = p1 - 60
+//     local e = math.floor(n / 3)
+//     local part = (n % 3) + 1
+//     dc_rgb[e] = dc_rgb[e] or {0, 0, 0}
+//     dc_rgb[e][part] = math.min(255, p2 * 2)
+//     led_color(e, 2, dc_rgb[e][1], dc_rgb[e][2], dc_rgb[e][3])
+//     led_value(e, 2, 100)
+//   end
+
+// Paints the state encoder with the colour the deck file names for Discord's state, then re-sends the
+// level Home Assistant asked for, because the profile sets its own intensity when it applies a colour.
+// The deck file is read here rather than cached, so editing it takes effect on the next repaint.
+public showDiscordState(HMIDIOUT? handle, bool muted, bool deafened, int brightness) {
+    if (handle == null) {
+        return;
+    }
+    let layout = deck.loadOrCreateDeck();
+    Rgb colour = layout.liveColour();
+    if (deafened) {
+        colour = layout.deafenedColour();
+    } else if (muted) {
+        colour = layout.mutedColour();
+    }
+    int element = layout.stateElement();
+    sendAll(handle, led.rgbMessages(layout.channel(), element, colour.red, colour.green,
+        colour.blue));
+    int controller = layout.controllerFor(element);
+    if (controller >= 0) {
+        sendAll(handle, [led.controlMessage(layout.channel(), controller, brightness)]);
+    }
+}
+
+// Puts back the level the deck remembers for any session that has just appeared, which is what
+// recovers an application whose update made Windows forget. `seen` holds the processes present on the
+// previous pass; the result replaces it.
+export applyStoredLevels(List<long> seen) -> List<long> {
+    let current = new List<long>();
+    let sessions = mixer.sessions();
+    for (Session session in sessions) {
+        current.push(session.pid);
+    }
+    for (Session session in sessions) {
+        if (seen.contains(session.pid)) {
+            continue;
+        }
+        long? wanted = volume.storedLevel(session.name);
+        if (wanted == null) {
+            continue;
+        }
+        int percent = wanted as int;
+        if (session.percent == percent) {
+            continue;
+        }
+        int changed = mixer.setVolume(session.name, percent);
+        log("volume: {session.name} appeared at {session.percent}%, put back to {percent}%"
+            + " ({changed} session(s))");
+    }
+    return current;
+}
+
+// Sends a list of messages through the EF44's output port.
+public sendAll(HMIDIOUT handle, uint[] messages) {
+    for (uint message in messages) {
+        midiOutShortMsg(handle, message);
+    }
+}
+
+// Lays out the deck's LEDs from the deck file, so the controllers and colours can be corrected without
+// a rebuild.
+export ledDeck() -> LedDeck {
+    let layout = deck.loadOrCreateDeck();
+    return new LedDeck(layout.channel(), layout.controllers());
+}
+
+// Runs the bridge until stopped, reconnecting whenever either side drops. This is what the logon
+// task starts.
+export runDaemon() -> int {
+    let settings = config.loadOrCreate();
+    string host = settings.mqttHost();
+    string base = settings.mqttBaseTopic();
+    string prefix = settings.mqttDiscoveryPrefix();
+    string node = "ef44";
+    string token = settings.discordAccessToken();
+    string clientId = settings.discordClientId();
+    if (host.isEmpty() || token.isEmpty() || clientId.isEmpty()) {
+        log("the configuration needs mqtt.host, discord.clientId and discord.accessToken");
+        return 1;
+    }
+    JsonObject device = ha.deviceBlock(settings.deviceName(), node);
+    string muteTopic = ha.commandTopic(base, "mute");
+    string deafTopic = ha.commandTopic(base, "deaf");
+    string muteState = ha.stateTopic(base, "mute");
+    string deafState = ha.stateTopic(base, "deaf");
+    string brightnessTopic = ha.commandTopic(base, "brightness");
+    string ledTopic = ha.commandTopic(base, "led");
+
+    // The LEDs, and the out port that drives them. A deck that cannot open the port still bridges
+    // Discord, so this is reported rather than fatal.
+    LedDeck leds = ledDeck();
+    HMIDIOUT? midi = null;
+    uint midiOpened = midiOutOpen(out midi, 1, 0, 0, 0);
+    if (midiOpened != 0 || midi == null) {
+        log("led: could not open the EF44 output, result {midiOpened}");
+    }
+
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        log("WSAStartup failed");
+        return 1;
+    }
+
+    int brightness = 100;
+    List<long> seen = new List<long>();
+    int running = 1;
+    while (running == 1) {
+        long sock = socket(2, 1, 0);
+        string service = settings.mqttPort().toString();
+        if (WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0) == 0) {
+            log("mqtt: cannot reach {host}:{service}, retrying in 5s");
+            closesocket(sock);
+            Sleep(5000);
+            continue;
+        }
+        byte[] receiveTimeout = new byte[4];
+        receiveTimeout[0] = 0xD0;
+        receiveTimeout[1] = 0x07;
+        setsockopt(sock, 0xFFFF, 0x1006, receiveTimeout, 4);
+        let incoming = new byte[8192];
+        byte[] hello = mqtt.connect(settings.mqttClientId(), settings.mqttUsername(),
+            settings.mqttPassword(), settings.mqttKeepAliveSeconds() as long);
+        send(sock, hello, hello.length as int, 0);
+        long firstSize = recv(sock, incoming, 8192, 0) as long;
+        Frame? connack = mqtt.readFrame(incoming, firstSize);
+        if (connack == null || mqtt.connectResult(connack) != ConnectResult.Accepted) {
+            log("mqtt: the broker refused, retrying in 5s");
+            closesocket(sock);
+            Sleep(5000);
+            continue;
+        }
+        byte[] mutePacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "mute"),
+            ha.switchConfig("Mute", "ef44_mute", base, "mute", "ON", "OFF", device), true);
+        byte[] deafPacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "deaf"),
+            ha.switchConfig("Deafen", "ef44_deaf", base, "deaf", "ON", "OFF", device), true);
+        send(sock, mutePacket, mutePacket.length as int, 0);
+        send(sock, deafPacket, deafPacket.length as int, 0);
+        byte[] brightnessPacket = mqtt.publishText(
+            ha.discoveryTopic(prefix, "number", node, "brightness"),
+            ha.numberConfig("LED brightness", "ef44_brightness", base, "brightness", 0, 100, 1,
+                "slider", device), true);
+        byte[] ledPacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "led"),
+            ha.switchConfig("LED", "ef44_led", base, "led", "ON", "OFF", device), true);
+        send(sock, brightnessPacket, brightnessPacket.length as int, 0);
+        send(sock, ledPacket, ledPacket.length as int, 0);
+        byte[] ledOn = mqtt.publishText(ha.stateTopic(base, "led"), "ON", true);
+        byte[] brightnessState = mqtt.publishText(ha.stateTopic(base, "brightness"), "100", true);
+        send(sock, ledOn, ledOn.length as int, 0);
+        send(sock, brightnessState, brightnessState.length as int, 0);
+        byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
+        send(sock, online, online.length as int, 0);
+        byte[] subscribePacket = mqtt.subscribe(1, base + "/+/set");
+        send(sock, subscribePacket, subscribePacket.length as int, 0);
+        log("mqtt: connected, discovery published, listening on {base}/+/set");
+
+        HANDLE? opened = openDiscordPipe();
+        if (opened == null) {
+            log("discord: not running, retrying in 5s");
+            closesocket(sock);
+            Sleep(5000);
+            continue;
+        }
+        HANDLE pipe = opened;
+        discordRoundTrip(pipe, discord.handshake(clientId), 200);
+        string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 100);
+        if (discord.eventOf(auth ?? "") == "ERROR") {
+            log("discord: the token was refused: {auth ?? ""}");
+            CloseHandle(pipe);
+            closesocket(sock);
+            Sleep(5000);
+            continue;
+        }
+        // Without this subscription Discord never volunteers a change, so a keyboard mute would be
+        // invisible to Home Assistant.
+        string? subscribed = discordRoundTrip(pipe,
+            discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 100);
+        log("discord: subscribed, event '{discord.eventOf(subscribed ?? "")}'");
+        string? current = discordRoundTrip(pipe, discord.getVoiceSettings("d-get"), 100);
+        bool muted = discord.dataFlag(current ?? "", "mute", false);
+        bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+        publishSwitch(sock, muteState, muted);
+        publishSwitch(sock, deafState, deafened);
+        showDiscordState(midi, muted, deafened, brightness);
+        log("discord: connected, mute={muted} deaf={deafened}");
+
+        bool alive = true;
+        int rounds = 0;
+        while (alive) {
+            rounds = rounds + 1;
+            if (rounds % 10 == 0) {
+                byte[] ping = mqtt.pingRequest();
+                if (send(sock, ping, 2, 0) <= 0) {
+                    alive = false;
+                }
+            }
+            byte[] buffer = new byte[4096];
+            int got = recv(sock, buffer, 4096, 0);
+            if (got == 0) {
+                alive = false;
+            } else if (got < 0) {
+                if (WSAGetLastError() != 10060) {
+                    alive = false;
+                }
+            } else {
+                bool changed = false;
+                for (Frame frame in framesIn(buffer, got as long)) {
+                    if (!mqtt.isKind(frame, PacketKind.Publish)) {
+                        continue;
+                    }
+                    string topic = mqtt.publishTopic(frame.body) ?? "";
+                    string payload = mqtt.publishPayload(frame.body);
+                    log("mqtt in: {topic} = '{payload}'");
+                    if (topic == muteTopic) {
+                        muted = payload == "ON";
+                        changed = true;
+                        log("ha -> discord: mute={muted}");
+                    } else if (topic == deafTopic) {
+                        deafened = payload == "ON";
+                        changed = true;
+                        log("ha -> discord: deaf={deafened}");
+                    } else if (topic == brightnessTopic) {
+                        long? percent = parse.parseLong(payload);
+                        if (percent != null) {
+                            brightness = percent as int;
+                            if (midi != null) {
+                                sendAll(midi, leds.setAll(brightness));
+                                showDiscordState(midi, muted, deafened, brightness);
+                            }
+                            log("led: every LED to {brightness}%");
+                        }
+                    } else if (topic == ledTopic) {
+                        if (midi != null) {
+                            if (payload == "ON") {
+                                sendAll(midi, leds.restore());
+                                log("led: restored");
+                            } else {
+                                sendAll(midi, leds.blank());
+                                log("led: blanked");
+                            }
+                        }
+                    }
+                }
+                if (changed) {
+                    // Deafen implies mute on Discord's side, so a deafened-but-unmuted combination is
+                    // inconsistent and is never worth sending.
+                    bool wantMute = deafened || muted;
+                    JsonObject wanted = new JsonObject();
+                    wanted.set("mute", new JsonBool(wantMute));
+                    wanted.set("deaf", new JsonBool(deafened));
+                    log("discord: setting mute={wantMute} deaf={deafened}");
+                    discordRoundTrip(pipe, discord.setVoiceSettings(wanted, "d-set"), 60);
+                    // Read the truth back rather than assuming the write took.
+                    string? after = discordRoundTrip(pipe, discord.getVoiceSettings("d-after"), 60);
+                    if (after != null) {
+                        muted = discord.dataFlag(after, "mute", muted);
+                        deafened = discord.dataFlag(after, "deaf", deafened);
+                    }
+                    publishSwitch(sock, muteState, muted);
+                    publishSwitch(sock, deafState, deafened);
+                    showDiscordState(midi, muted, deafened, brightness);
+                    log("discord: now mute={muted} deaf={deafened} (published)");
+                }
+            }
+            // Updates Discord volunteered, such as muting with the keyboard.
+            uint available = 0;
+            int peeked = PeekNamedPipe(pipe, 0, 0, 0, out available, 0);
+            if (peeked == 0) {
+                log("discord: the pipe closed");
+                alive = false;
+            } else if (available > 0) {
+                byte[] reply = new byte[8192];
+                uint read = 0;
+                ReadFile(pipe, reply, 8192, out read, null);
+                long offset = 0;
+                while (offset < (read as long)) {
+                    Message? message = discord.readMessageAt(reply, offset, read as long);
+                    if (message == null) {
+                        break;
+                    }
+                    string event = discord.eventOf(message.payload);
+                    if (!event.isEmpty()) {
+                        log("discord in: '{event}'");
+                    }
+                    if (event == "VOICE_SETTINGS_UPDATE") {
+                        bool nowMuted = discord.dataFlag(message.payload, "mute", muted);
+                        bool nowDeaf = discord.dataFlag(message.payload, "deaf", deafened);
+                        log("discord: event says mute={nowMuted} deaf={nowDeaf}");
+                        if (nowMuted != muted || nowDeaf != deafened) {
+                            muted = nowMuted;
+                            deafened = nowDeaf;
+                            publishSwitch(sock, muteState, muted);
+                            publishSwitch(sock, deafState, deafened);
+                            showDiscordState(midi, muted, deafened, brightness);
+                            log("discord -> ha: mute={muted} deaf={deafened}");
+                        }
+                    }
+                    offset = offset + message.size;
+                }
+            }
+            seen = applyStoredLevels(seen);
+        }
+        log("a connection dropped; reconnecting in 5s");
+        CloseHandle(pipe);
+        closesocket(sock);
+        Sleep(5000);
+    }
+    WSACleanup();
+    return 0;
+}
+
+// Asks Discord to authorise this application, which raises its consent dialog. Every command needs
+// this first: without it the RPC server answers code 4006.
+export discordAuthorize() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    if (clientId.isEmpty()) {
+        print("no discord.clientId in the configuration");
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+
+    print("sending AUTHORIZE; Discord will show a consent dialog, so up to 30 seconds");
+    string? granted = discordRoundTrip(pipe, discord.authorize(clientId, "auth-1"), 600);
+    if (granted == null) {
+        print("AUTHORIZE got no reply within 30 seconds");
+        CloseHandle(pipe);
+        return 1;
+    }
+    print("AUTHORIZE -> command '{discord.commandOf(granted)}', event '{discord.eventOf(granted)}'");
+    print("payload: {granted}");
+
+    // Try the returned code as a token directly, which would make the documented HTTPS exchange
+    // unnecessary.
+    string grantedCode = discord.dataText(granted, "code") ?? "";
+    if (grantedCode.isEmpty()) {
+        print("no code came back, so there is nothing to exchange");
+        CloseHandle(pipe);
+        return 1;
+    }
+    print("trying the code as a token, before any HTTPS exchange");
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(grantedCode, "auth-2"), 100);
+    string shownAuthenticated = authenticated ?? "(no reply)";
+    print("AUTHENTICATE -> {shownAuthenticated}");
+    string? after = discordRoundTrip(pipe, discord.getVoiceSettings("get-2"), 100);
+    string shownAfter = after ?? "(no reply)";
+    print("GET_VOICE_SETTINGS -> {shownAfter}");
+
+    // With consent given, ask the server for the voice settings again.
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("get-1"), 100);
+    string shownCurrent = current ?? "(no reply)";
+    print("GET_VOICE_SETTINGS (unauthenticated) -> {shownCurrent}");
+    CloseHandle(pipe);
+    return 0;
+}
+
+// The whole Discord path: handshake, AUTHORIZE, the HTTPS token exchange, AUTHENTICATE, and then the
+// commands that were refused before. The token is cached in the configuration, so the consent and
+// the exchange happen once rather than at every start.
+export discordConnect() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    if (clientId.isEmpty()) {
+        print("no discord.clientId in the configuration");
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+
+    string token = settings.discordAccessToken();
+    string refreshToken = settings.discordRefreshToken();
+    if (!token.isEmpty() && !refreshToken.isEmpty()) {
+        print("using the access token already in the configuration");
+    } else if (token.isEmpty() && !refreshToken.isEmpty() && !secret.isEmpty()) {
+        print("no access token; renewing it from the refresh token");
+        string renewed = try discord.refresh(clientId, secret, refreshToken);
+        token = discord.accessTokenOf(renewed) ?? "";
+        if (token.isEmpty()) {
+            print("the renewal returned no access token");
+            CloseHandle(pipe);
+            return 1;
+        }
+        settings.setString("discord", "accessToken", token);
+        string rotated = discord.refreshTokenOf(renewed) ?? "";
+        if (!rotated.isEmpty()) {
+            settings.setString("discord", "refreshToken", rotated);
+        }
+        try settings.save(config.configFile());
+        print("renewed the access token without asking you again");
+    } else {
+        if (secret.isEmpty()) {
+            print("no discord.clientSecret in the configuration, so the exchange cannot run");
+            CloseHandle(pipe);
+            return 1;
+        }
+        print("asking Discord to authorise the application");
+        string? granted = discordRoundTrip(pipe, discord.authorize(clientId, "auth-1"), 600);
+        string code = discord.dataText(granted ?? "", "code") ?? "";
+        if (code.isEmpty()) {
+            print("AUTHORIZE returned no code: {granted ?? "(no reply)"}");
+            CloseHandle(pipe);
+            return 1;
+        }
+        print("AUTHORIZE returned a code; trading it for a token over HTTPS");
+        string response = try discord.exchangeCode(clientId, secret, code);
+        token = discord.accessTokenOf(response) ?? "";
+        if (token.isEmpty()) {
+            print("the exchange returned no access token: {response}");
+            CloseHandle(pipe);
+            return 1;
+        }
+        string tokenLength = (token.length as long).toString();
+        print("the exchange returned an access token of {tokenLength} characters");
+        settings.setString("discord", "accessToken", token);
+        string issued = discord.refreshTokenOf(response) ?? "";
+        if (!issued.isEmpty()) {
+            settings.setString("discord", "refreshToken", issued);
+            print("and a refresh token, so an expired access token never needs a new consent");
+        }
+        try settings.save(config.configFile());
+    }
+
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "auth-2"), 100);
+    print("AUTHENTICATE -> command '{discord.commandOf(authenticated ?? "")}', "
+        + "event '{discord.eventOf(authenticated ?? "")}'");
+
+    // The commands that were refused with 4006 before authenticating.
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("get-1"), 100);
+    string shownCurrent = current ?? "(no reply)";
+    print("GET_VOICE_SETTINGS -> {shownCurrent}");
+
+    bool muted = discord.dataFlag(current ?? "", "mute", false);
+    bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+    print("current state: mute={muted} deaf={deafened}");
+
+    // Set them back to what they already are, so the write path is proved without changing anything
+    // audibly on a live client.
+    JsonObject same = new JsonObject();
+    same.set("mute", new JsonBool(muted));
+    same.set("deaf", new JsonBool(deafened));
+    string? echo = discordRoundTrip(pipe, discord.setVoiceSettings(same, "set-1"), 100);
+    print("SET_VOICE_SETTINGS -> command '{discord.commandOf(echo ?? "")}', "
+        + "event '{discord.eventOf(echo ?? "")}'");
+
+    string? subscribed = discordRoundTrip(pipe,
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "sub-1"), 100);
+    print("SUBSCRIBE -> command '{discord.commandOf(subscribed ?? "")}', "
+        + "event '{discord.eventOf(subscribed ?? "")}'");
+
+    CloseHandle(pipe);
+    return 0;
+} catch (HttpError problem) {
+    print("the HTTPS exchange failed: {problem.message}");
+    return 1;
+} catch (FileSystemError problem) {
+    print("could not write the configuration: {problem.message}");
+    return 1;
+}
+
+// The Discord <-> Home Assistant bridge: mute and deafen appear as switches in Home Assistant, can
+// be turned there, and their state is published back. Bounded so it can be exercised from the
+// console; the daemon runs the same loop without a bound.
+export discordHa() -> int {
+    int iterations = 5;
+    let settings = config.loadOrCreate();
+    string host = settings.mqttHost();
+    string base = settings.mqttBaseTopic();
+    string prefix = settings.mqttDiscoveryPrefix();
+    string node = "ef44";
+    if (host.isEmpty()) {
+        print("no mqtt.host in the configuration");
+        return 1;
+    }
+    JsonObject device = ha.deviceBlock(settings.deviceName(), node);
+
+    // Home Assistant's side: one connection, retained discovery, one wildcard subscription.
+    byte[] startup = new byte[512];
+    if (WSAStartup(514, startup) != 0) {
+        print("WSAStartup failed");
+        return 1;
+    }
+    long sock = socket(2, 1, 0);
+    string service = settings.mqttPort().toString();
+    if (WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0) == 0) {
+        print("could not reach the broker, err={WSAGetLastError()}");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    byte[] receiveTimeout = new byte[4];
+    receiveTimeout[0] = 0xD0;
+    receiveTimeout[1] = 0x07;
+    setsockopt(sock, 0xFFFF, 0x1006, receiveTimeout, 4);
+
+    let incoming = new byte[8192];
+    byte[] hello = mqtt.connect(settings.mqttClientId(), settings.mqttUsername(),
+        settings.mqttPassword(), settings.mqttKeepAliveSeconds() as long);
+    send(sock, hello, hello.length as int, 0);
+    long firstSize = recv(sock, incoming, 8192, 0) as long;
+    Frame? connack = mqtt.readFrame(incoming, firstSize);
+    if (connack == null || mqtt.connectResult(connack) != ConnectResult.Accepted) {
+        print("the broker refused the connection");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    print("mqtt: connected to {host}");
+
+    byte[] mutePacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "mute"),
+        ha.switchConfig("Mute", "ef44_mute", base, "mute", "ON", "OFF", device), true);
+    byte[] deafPacket = mqtt.publishText(ha.discoveryTopic(prefix, "switch", node, "deaf"),
+        ha.switchConfig("Deafen", "ef44_deaf", base, "deaf", "ON", "OFF", device), true);
+    send(sock, mutePacket, mutePacket.length as int, 0);
+    send(sock, deafPacket, deafPacket.length as int, 0);
+    byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
+    send(sock, online, online.length as int, 0);
+    print("ha: published the mute and deafen switches, and availability");
+
+    byte[] subscribePacket = mqtt.subscribe(1, base + "/+/set");
+    send(sock, subscribePacket, subscribePacket.length as int, 0);
+    string muteTopic = ha.commandTopic(base, "mute");
+    string deafTopic = ha.commandTopic(base, "deaf");
+    print("ha: listening on {base}/+/set");
+
+    // Discord's side, authenticated from the token already in the configuration.
+    string token = settings.discordAccessToken();
+    if (token.isEmpty()) {
+        print("no discord.accessToken; run 'discord-connect' first");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? helloReply = discordRoundTrip(pipe, discord.handshake(settings.discordClientId()), 200);
+    print("discord: handshake -> '{discord.eventOf(helloReply ?? "")}'");
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "br-auth"), 100);
+    print("discord: authenticate -> '{discord.eventOf(authenticated ?? "")}'");
+
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("br-get"), 100);
+    bool muted = discord.dataFlag(current ?? "", "mute", false);
+    bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+    publishSwitch(sock, ha.stateTopic(base, "mute"), muted);
+    publishSwitch(sock, ha.stateTopic(base, "deaf"), deafened);
+    print("state: mute={muted} deaf={deafened} (published)");
+
+    // Prove the command path without changing anything audibly: send the value already in force.
+    string echo = muted ? "ON" : "OFF";
+    byte[] selfCommand = mqtt.publishText(muteTopic, echo, false);
+    send(sock, selfCommand, selfCommand.length as int, 0);
+    print("sent an idempotent command to {muteTopic}: '{echo}'");
+
+    for (int round = 0; round < iterations; round++) {
+        bool changed = false;
+        byte[] buffer = new byte[4096];
+        int got = recv(sock, buffer, 4096, 0);
+        if (got > 0) {
+            for (Frame frame in framesIn(buffer, got as long)) {
+                if (!mqtt.isKind(frame, PacketKind.Publish)) {
+                    continue;
+                }
+                string topic = mqtt.publishTopic(frame.body) ?? "";
+                string payload = mqtt.publishPayload(frame.body);
+                if (topic == muteTopic) {
+                    muted = payload == "ON";
+                    print("ha -> discord: mute={muted}");
+                    changed = true;
+                } else if (topic == deafTopic) {
+                    deafened = payload == "ON";
+                    print("ha -> discord: deaf={deafened}");
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            JsonObject wanted = new JsonObject();
+            wanted.set("mute", new JsonBool(muted));
+            wanted.set("deaf", new JsonBool(deafened));
+            string? applied = discordRoundTrip(pipe, discord.setVoiceSettings(wanted, "br-set"), 60);
+            if (discord.eventOf(applied ?? "") == "ERROR") {
+                print("discord refused the change: {applied ?? ""}");
+            }
+            publishSwitch(sock, ha.stateTopic(base, "mute"), muted);
+            publishSwitch(sock, ha.stateTopic(base, "deaf"), deafened);
+        }
+        // Updates Discord volunteered, such as someone muting with the keyboard.
+        uint available = 0;
+        PeekNamedPipe(pipe, 0, 0, 0, out available, 0);
+        if (available > 0) {
+            byte[] reply = new byte[8192];
+            uint read = 0;
+            ReadFile(pipe, reply, 8192, out read, null);
+            long offset = 0;
+            while (offset < (read as long)) {
+                Message? message = discord.readMessageAt(reply, offset, read as long);
+                if (message == null) {
+                    break;
+                }
+                if (discord.eventOf(message.payload) == "VOICE_SETTINGS_UPDATE") {
+                    bool nowMuted = discord.dataFlag(message.payload, "mute", muted);
+                    bool nowDeaf = discord.dataFlag(message.payload, "deaf", deafened);
+                    if (nowMuted != muted || nowDeaf != deafened) {
+                        muted = nowMuted;
+                        deafened = nowDeaf;
+                        publishSwitch(sock, ha.stateTopic(base, "mute"), muted);
+                        publishSwitch(sock, ha.stateTopic(base, "deaf"), deafened);
+                        print("discord -> ha: mute={muted} deaf={deafened}");
+                    }
+                }
+                offset = offset + message.size;
+            }
+        }
+    }
+
+    byte[] goodbye = mqtt.disconnect();
+    send(sock, goodbye, 2, 0);
+    CloseHandle(pipe);
+    closesocket(sock);
+    WSACleanup();
+    print("bridge: finished");
+    return 0;
+}
+
+// Talks to the running Discord over its IPC pipe: open it, handshake, print the reply. The reply
+// is read only once the pipe says it has bytes, so a Discord that never answers cannot hang this.
+export discordProbe() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    bool placeholder = clientId.isEmpty();
+    if (placeholder) {
+        clientId = "0";
+    }
+    string shown = placeholder ? "(none in config, so a placeholder)" : clientId;
+    print("client id: {shown}");
+
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running: none of \\\\.\\pipe\\discord-ipc-0..9 opens");
+        return 1;
+    }
+    HANDLE pipe = opened;
+
+    byte[] request = discord.handshake(clientId);
+    string? hello = discordRoundTrip(pipe, request, 200);
+    if (hello == null) {
+        print("no reply to the handshake within 10 seconds");
+        CloseHandle(pipe);
+        return 1;
+    }
+    print("handshake -> command '{discord.commandOf(hello)}', event '{discord.eventOf(hello)}'");
+
+    // Read the current voice settings. This changes nothing.
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("get-1"), 100);
+    if (current == null) {
+        print("GET_VOICE_SETTINGS got no reply");
+    } else {
+        print("GET_VOICE_SETTINGS -> {current}");
+    }
+    bool muted = discord.dataFlag(current ?? "", "mute", false);
+    bool deafened = discord.dataFlag(current ?? "", "deaf", false);
+    print("current state: mute={muted} deaf={deafened}");
+
+    // Set them back to what they already are, so the write path is proved without changing
+    // anything audibly on a live client.
+    JsonObject same = new JsonObject();
+    same.set("mute", new JsonBool(muted));
+    same.set("deaf", new JsonBool(deafened));
+    string? echo = discordRoundTrip(pipe, discord.setVoiceSettings(same, "set-1"), 100);
+    if (echo == null) {
+        print("SET_VOICE_SETTINGS got no reply");
+    } else {
+        print("SET_VOICE_SETTINGS -> command '{discord.commandOf(echo)}', "
+            + "event '{discord.eventOf(echo)}'");
+    }
+
+    // Subscribe, which is what will keep the LEDs in step with Discord's own state.
+    string? subscribed = discordRoundTrip(pipe,
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "sub-1"), 100);
+    if (subscribed == null) {
+        print("SUBSCRIBE got no reply");
+    } else {
+        print("SUBSCRIBE -> command '{discord.commandOf(subscribed)}', "
+            + "event '{discord.eventOf(subscribed)}'");
+    }
+    CloseHandle(pipe);
+    return 0;
+}
+
+// Proves the renewal path: gets a new access token from the refresh token, which is what an expired
+// token needs, with no consent dialog and no AUTHORIZE.
+export discordRenew() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    string refreshToken = settings.discordRefreshToken();
+    if (clientId.isEmpty() || secret.isEmpty()) {
+        print("discord.clientId and discord.clientSecret are both needed");
+        return 1;
+    }
+    if (refreshToken.isEmpty()) {
+        print("no discord.refreshToken yet; run 'discord-connect' once to obtain one");
+        return 1;
+    }
+    print("renewing with the refresh token, with no AUTHORIZE");
+    string response = try discord.refresh(clientId, secret, refreshToken);
+    string token = discord.accessTokenOf(response) ?? "";
+    if (token.isEmpty()) {
+        print("the renewal failed: {response}");
+        return 1;
+    }
+    string tokenLength = (token.length as long).toString();
+    print("renewed: an access token of {tokenLength} characters");
+    settings.setString("discord", "accessToken", token);
+    string rotated = discord.refreshTokenOf(response) ?? "";
+    if (!rotated.isEmpty()) {
+        settings.setString("discord", "refreshToken", rotated);
+        print("the refresh token rotated, so the new one is stored");
+    }
+    try settings.save(config.configFile());
+    print("saved both tokens");
+
+    // Prove the renewed token is accepted by the RPC server.
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running, so the token could not be tried");
+        return 0;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+    string? authenticated = discordRoundTrip(pipe, discord.authenticate(token, "renew-1"), 100);
+    print("AUTHENTICATE -> event '{discord.eventOf(authenticated ?? "")}'");
+    string? current = discordRoundTrip(pipe, discord.getVoiceSettings("renew-2"), 100);
+    print("GET_VOICE_SETTINGS -> event '{discord.eventOf(current ?? "")}', "
+        + "mute={discord.dataFlag(current ?? "", "mute", false)}");
+    CloseHandle(pipe);
+    return 0;
+} catch (HttpError problem) {
+    print("the renewal failed over HTTPS: {problem.message}");
+    return 1;
+} catch (FileSystemError problem) {
+    print("could not save the configuration: {problem.message}");
+    return 1;
+}
+
+// What a token response actually contains, with values withheld: whether Discord issued a refresh
+// token, and how long the access token lasts. That decides whether an expired token can be renewed
+// without going through AUTHORIZE again.
+export discordTokenShape() -> int {
+    let settings = config.loadOrCreate();
+    string clientId = settings.discordClientId();
+    string secret = settings.discordClientSecret();
+    if (clientId.isEmpty() || secret.isEmpty()) {
+        print("discord.clientId and discord.clientSecret are both needed");
+        return 1;
+    }
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        print("Discord is not running");
+        return 1;
+    }
+    HANDLE pipe = opened;
+    string? hello = discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    print("handshake -> event '{discord.eventOf(hello ?? "")}'");
+    string? granted = discordRoundTrip(pipe, discord.authorize(clientId, "shape-1"), 600);
+    string code = discord.dataText(granted ?? "", "code") ?? "";
+    if (code.isEmpty()) {
+        print("AUTHORIZE returned no code");
+        CloseHandle(pipe);
+        return 1;
+    }
+    string response = try discord.exchangeCode(clientId, secret, code);
+    CloseHandle(pipe);
+
+    JsonObject? parsed = (try Json.parse(response)).asObject();
+    if (parsed == null) {
+        print("the response was not a JSON object: {response}");
+        return 1;
+    }
+    print("the token response carries these keys:");
+    for (let member in parsed) {
+        print("  - {member.key}");
+    }
+    long seconds = parsed.get("expires_in")?.asLong() ?? -1;
+    if (seconds >= 0) {
+        print("access token lifetime: {seconds} seconds");
+    } else {
+        print("access token lifetime: the response names none");
+    }
+    string? refresh = parsed.get("refresh_token")?.asString();
+    print("refresh token present: {refresh != null}");
+    if (refresh != null) {
+        string refreshLength = (refresh.length as long).toString();
+        print("refresh token length: {refreshLength}");
+    }
+    return 0;
+} catch (HttpError problem) {
+    print("the HTTPS exchange failed: {problem.message}");
+    return 1;
+} catch (JsonError problem) {
+    print("the response was not JSON: {problem.message}");
+    return 1;
+}
+
+// Demonstrates what the panel needed: set every LED, blank them all, then put them all back without
+// touching a control.
+export ledDemo() -> int {
+    let leds = ledDeck();
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    print("setting every LED to 100%");
+    sendAll(handle, leds.setAll(100));
+    Sleep(3000);
+    print("blanking every LED");
+    sendAll(handle, leds.blank());
+    Sleep(3000);
+    print("restoring every LED to what it held");
+    sendAll(handle, leds.restore());
+    Sleep(3000);
+    print("done");
+    midiOutClose(handle);
+    return 0;
+}
+
+// Sets one element's LED to an arbitrary RGB colour.
+export ledRgb() -> int {
+    let settings = config.loadOrCreate();
+    let args = environment.arguments();
+    if (args.length < 5) {
+        print("usage: led-rgb <element> <red> <green> <blue>");
+        return 1;
+    }
+    long? elementValue = parse.parseLong(args[1]);
+    long? redValue = parse.parseLong(args[2]);
+    long? greenValue = parse.parseLong(args[3]);
+    long? blueValue = parse.parseLong(args[4]);
+    if (elementValue == null || redValue == null || greenValue == null || blueValue == null) {
+        print("usage: led-rgb <element> <red> <green> <blue>");
+        return 1;
+    }
+    HMIDIOUT? handle = null;
+    uint opened = midiOutOpen(out handle, 1, 0, 0, 0);
+    if (opened != 0 || handle == null) {
+        print("could not open the EF44 output, result {opened}");
+        return 1;
+    }
+    uint[] messages = led.rgbMessages(settings.deviceChannel(), elementValue as int,
+        redValue as int, greenValue as int, blueValue as int);
+    sendAll(handle, messages);
+    // The colour only shows once an intensity follows it.
+    sendAll(handle,
+        [led.controlMessage(settings.deviceChannel(), 32 + (elementValue as int), 100)]);
+    print("element {elementValue} -> rgb({redValue}, {greenValue}, {blueValue})");
+    Sleep(300);
+    midiOutClose(handle);
+    return 0;
+}

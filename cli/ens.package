@@ -1,0 +1,11 @@
+package deck.cli {
+    ens "0.19";
+    version "0.1.0";
+
+    dependency deck.core;
+
+    native libc system;
+    native winmm;
+    native ws2_32;
+    native user32;
+}

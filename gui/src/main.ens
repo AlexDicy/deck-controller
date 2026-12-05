@@ -1,0 +1,6 @@
+// The program the logon task starts: no console, the same daemon the command line can run.
+import @deck.core.bridge;
+
+main() -> int {
+    return bridge.runDaemon();
+}

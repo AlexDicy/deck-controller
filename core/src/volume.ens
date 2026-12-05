@@ -42,7 +42,7 @@ sameName(string left, string right) -> bool {
 export final class Levels {
     JsonObject document;
 
-    public constructor(this.document);
+    export constructor(this.document);
 
     levels() -> JsonObject {
         JsonObject? found = this.document.get("levels")?.asObject();
@@ -55,7 +55,7 @@ export final class Levels {
     }
 
     // The level wanted for `executable`, or null when none is stored.
-    public levelFor(string executable) -> long? {
+    export levelFor(string executable) -> long? {
         JsonObject all = this.levels();
         long? exact = all.get(executable)?.asLong();
         if (exact != null) {
@@ -74,7 +74,7 @@ export final class Levels {
 
     // Stores a level, replacing an entry that differs only in case so the file never grows two keys
     // for one application.
-    public setLevel(string executable, int percent) {
+    export setLevel(string executable, int percent) {
         JsonObject all = this.levels();
         string? existing = null;
         for (let member in all) {
@@ -89,7 +89,7 @@ export final class Levels {
         all.set(executable, JsonNumber.of(percent as long));
     }
 
-    public static load(Path file) -> Levels throws FileSystemError, JsonError {
+    export static load(Path file) -> Levels throws FileSystemError, JsonError {
         JsonObject? object = (try Json.parse(try file.readText())).asObject();
         if (object == null) {
             throw new JsonError("the levels file must hold a JSON object", 0, 1, 1);
@@ -97,7 +97,7 @@ export final class Levels {
         return new Levels(object);
     }
 
-    public save(Path file) throws FileSystemError {
+    export save(Path file) throws FileSystemError {
         Path? directory = file.parent();
         if (directory != null) {
             try directory.createDirectories();
@@ -107,7 +107,7 @@ export final class Levels {
 }
 
 // The level stored for `executable`, or null when none is or the file cannot be read.
-public storedLevel(string executable) -> long? {
+export storedLevel(string executable) -> long? {
     Path file = volumeFile();
     if (!file.exists()) {
         return null;
@@ -121,7 +121,7 @@ public storedLevel(string executable) -> long? {
 }
 
 // Remembers a level and writes it, so a session that appears later is put back to it.
-public rememberLevel(string executable, int percent) {
+export rememberLevel(string executable, int percent) {
     Path file = volumeFile();
     Levels levels = new Levels(new JsonObject());
     if (file.exists()) {

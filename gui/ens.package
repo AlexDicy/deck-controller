@@ -1,0 +1,10 @@
+package deck.DeckController {
+    ens "0.19";
+    version "0.1.0";
+
+    dependency deck.core;
+
+    subsystem "windows";
+
+    native libc system;
+}

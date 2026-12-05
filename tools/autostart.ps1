@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 $taskName = 'deck-controller'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectRoot = Split-Path -Parent $here
-$exe = Join-Path $projectRoot 'controller.exe'
+$exe = Join-Path $projectRoot 'DeckController.exe'
 
 function Show-Status {
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
