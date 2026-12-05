@@ -27,6 +27,9 @@ elseif cmd == 176 and p1 >= 60 and p1 <= 83 then
   local part = (n % 3) + 1
   dc_rgb[e] = dc_rgb[e] or { 0, 0, 0 }
   dc_rgb[e][part] = math.min(255, p2 * 2)
+  -- Layer 1 is the profile's own gradient, and its low end is not black, so an element the daemon
+  -- colours would stay lit at intensity 0. Black it out: the daemon's colour is layer 2 alone.
+  led_color(e, 1, 0, 0, 0)
   led_color(e, 2, dc_rgb[e][1], dc_rgb[e][2], dc_rgb[e][3])
   -- The colour keeps the level the daemon last set, so a colour change never undoes the brightness
   -- and never lights an element while the LEDs are off.
