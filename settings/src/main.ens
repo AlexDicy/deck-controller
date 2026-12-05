@@ -128,6 +128,7 @@ external from user32 {
     SetFocus(HWND? window) -> HWND?;
     ScreenToClient(HWND? window, out Point point) -> int;
     DrawFocusRect(long dc, Rect rect) -> int;
+    GetClientRect(HWND? window, out Rect rect) -> int;
     SendDlgItemMessageA(HWND? window, int id, uint message, long wparam, string text) -> long;
     SetWindowLongPtrA(HWND? window, int index, long value) -> long;
     GetWindowLongPtrA(HWND? window, int index) -> long;
@@ -163,6 +164,8 @@ external from gdi32 {
     CreatePen(int style, int width, uint colour) -> long;
     MoveToEx(long dc, int x, int y, long previous) -> int;
     LineTo(long dc, int x, int y) -> int;
+    Ellipse(long dc, int left, int top, int right, int bottom) -> int;
+    GetTextExtentPoint32A(long dc, string text, int count, out Point size) -> int;
     RoundRect(long dc, int left, int top, int right, int bottom, int width, int height) -> int;
     CreateFontA(int height, int width, int escapement, int orientation, int weight, int italic, int underline,
                 int strike, int charset, int precision, int clip, int quality, int pitch, string face) -> long;
@@ -278,44 +281,68 @@ postedCloseRequest() -> uint {
     return 0x8003;
 }
 
-// Colours as 0x00BBGGRR. `dark` follows the system app theme.
+// Colours as 0x00BBGGRR. `dark` follows the system app theme. The dark palette is the mockup's:
+// window #11161D, card #161C25 with border #262D38, field #1D2430 with border #2B3340, text #E6E9EE,
+// muted text #8B94A3, accent #1E9BFF.
 backgroundColour(bool dark) -> uint {
     if (dark) {
-        return 0x202020;
+        return 0x1D1611;
     }
     return 0xF3F3F3;
 }
 
-fieldColour(bool dark) -> uint {
+cardColour(bool dark) -> uint {
     if (dark) {
-        return 0x2B2B2B;
+        return 0x251C16;
     }
     return 0xFFFFFF;
 }
 
+cardBorder(bool dark) -> uint {
+    if (dark) {
+        return 0x382D26;
+    }
+    return 0xE0E0E0;
+}
+
+fieldColour(bool dark) -> uint {
+    if (dark) {
+        return 0x30241D;
+    }
+    return 0xF6F6F6;
+}
+
+// The thin border of a field or of an ordinary button.
+neutralBorder(bool dark) -> uint {
+    if (dark) {
+        return 0x40332B;
+    }
+    return 0xD1D1D1;
+}
+
 textColour(bool dark) -> uint {
     if (dark) {
-        return 0xFFFFFF;
+        return 0xEEE9E6;
     }
     return 0x1B1B1B;
 }
 
 mutedColour(bool dark) -> uint {
     if (dark) {
-        return 0xA0A0A0;
+        return 0xA3948B;
     }
     return 0x605E5C;
 }
 
-// The accent of the Save button: light #0067C0, dark #4CC2FF; hover and press shift it.
+// The accent: dark #1E9BFF, light #0067C0; level 1 is the pointer over it, 2 pressed.
 accentColour(bool dark, int level) -> uint {
     if (dark) {
         if (level == 2) {
-            return 0xE0A93A;
+            return 0xDB8015;
         } else if (level == 1) {
-            return 0xFFCD6B;
+            return 0xFFB14D;
         }
-        return 0xFFC24C;
+        return 0xFF9B1E;
     }
     if (level == 2) {
         return 0x8C4E00;
@@ -325,12 +352,58 @@ accentColour(bool dark, int level) -> uint {
     return 0xC06700;
 }
 
-// Text on the accent fill: dark on the light cyan of dark mode, white on the blue of light mode.
+// Text on the accent fill.
 onAccent(bool dark) -> uint {
+    return 0xFFFFFF;
+}
+
+// Fill of an ordinary button: level 0 resting, 1 pointer over, 2 pressed.
+neutralColour(bool dark, int level) -> uint {
     if (dark) {
-        return 0x101010;
+        if (level == 2) {
+            return 0x281E18;
+        } else if (level == 1) {
+            return 0x3B2D25;
+        }
+        return 0x30241D;
+    }
+    if (level == 2) {
+        return 0xE6E6E6;
+    } else if (level == 1) {
+        return 0xF3F3F3;
     }
     return 0xFFFFFF;
+}
+
+// What a control sits on: the card for everything on a page, the window for the tabs and the bottom row.
+surfaceFor(bool dark, int id) -> uint {
+    if (id >= 9000) {
+        return backgroundColour(dark);
+    }
+    return cardColour(dark);
+}
+
+// Scales a layout number written for 96 dpi.
+px(int value, int d) -> int {
+    return (value * d + 48) / 96;
+}
+
+// The DPI kept in the window's user data (bits 8 and up), 96 when not yet set.
+dpiOf(HWND? window) -> int {
+    int d = ((GetWindowLongPtrA(window, -21) >> 8) & 0xFFFF) as int;
+    if (d == 0) {
+        return 96;
+    }
+    return d;
+}
+
+// A font at `points` and `weight` in the face the window chose (bit 2 of its user data: Variable).
+makeFont(HWND? window, int points, int weight) -> long {
+    string face = "Segoe UI";
+    if ((GetWindowLongPtrA(window, -21) & 4) != 0) {
+        face = "Segoe UI Variable Text";
+    }
+    return createFont(0 - (points * dpiOf(window) + 36) / 72, weight, face);
 }
 
 // Reading a number out of the bytes C wrote.
@@ -359,13 +432,9 @@ paintControl(HWND? window, uint message, long dc, HWND? control) -> long {
     uint background = backgroundColour(dark);
     uint text = textColour(dark);
     if (message == 0x0138) {
-        long data = GetWindowLongPtrA(control, -21);
-        if (data != 0) {
-            SetDCBrushColor(dc, (data & 0xFFFFFF) as uint);
-            return GetStockObject(18);
-        }
         int id = GetDlgCtrlID(control);
-        if (id == idStatus() || id == idHint()) {
+        background = surfaceFor(dark, id);
+        if (id == idHint() || (id >= 2120 && id < 2123)) {
             text = mutedColour(dark);
         }
     } else if (message == 0x0133 || message == 0x0134) {
@@ -388,58 +457,87 @@ drawButton(HWND? window, byte[] raw) {
     Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
                  bottom: intAt(raw, 52) as int};
     bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
     HWND? button = GetDlgItem(window, id);
     long data = GetWindowLongPtrA(button, -21);
     bool hot = (data & 1) != 0;
     bool chosen = (data & 2) != 0;
     bool pressed = (state & 1) != 0;
+    bool isTab = id >= 9010 && id < 9013;
     int level = 0;
     if (pressed) {
         level = 2;
     } else if (hot) {
         level = 1;
     }
-    SetDCBrushColor(dc, backgroundColour(dark));
+    SetDCBrushColor(dc, surfaceFor(dark, id));
     FillRect(dc, area, GetStockObject(18));
-    int rounding = (area.bottom - area.top) / 3;
     uint ink = textColour(dark);
+    long ownFont = 0;
     SelectObject(dc, GetStockObject(18));
     if (id == idSave()) {
         SetDCBrushColor(dc, accentColour(dark, level));
         SelectObject(dc, GetStockObject(8));
-        RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, rounding, rounding);
+        RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, px(16, d), px(16, d));
         ink = onAccent(dark);
-    } else if (id >= 9010 && id < 9013) {
+        ownFont = makeFont(window, 10, 600);
+    } else if (isTab) {
         if (!chosen) {
             ink = mutedColour(dark);
         }
         if (level > 0) {
-            SetDCBrushColor(dc, neutralColour(dark, level + 1));
+            SetDCBrushColor(dc, neutralColour(dark, level));
             SelectObject(dc, GetStockObject(8));
-            RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, rounding, rounding);
+            RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, px(12, d), px(12, d));
         }
+        int weight = 400;
         if (chosen) {
-            int thickness = (area.bottom - area.top) / 11;
-            if (thickness < 3) {
-                thickness = 3;
-            }
-            int inset = (area.right - area.left) / 5;
-            SetDCBrushColor(dc, accentColour(dark, 0));
-            SelectObject(dc, GetStockObject(8));
-            RoundRect(dc, area.left + inset, area.bottom - thickness, area.right - inset + 1, area.bottom + 1,
-                      thickness, thickness);
+            weight = 600;
+            ink = textColour(dark);
         }
+        ownFont = makeFont(window, 11, weight);
     } else {
         SetDCBrushColor(dc, neutralColour(dark, level));
-        SetDCPenColor(dc, neutralBorder(dark));
-        SelectObject(dc, GetStockObject(19));
-        RoundRect(dc, area.left, area.top, area.right, area.bottom, rounding, rounding);
+        long pen = CreatePen(6, 1, neutralBorder(dark));
+        long before = SelectObject(dc, pen);
+        RoundRect(dc, area.left, area.top, area.right, area.bottom, px(14, d), px(14, d));
+        SelectObject(dc, before);
+        DeleteObject(pen);
     }
     SetBkMode(dc, 1);
     SetTextColor(dc, ink);
-    SelectObject(dc, SendMessageA(button, 0x0031, 0, 0));
-    DrawTextA(dc, textOf(window, id), -1, area, 0x25);
-    if ((state & 0x10) != 0) {
+    long previous = 0;
+    if (ownFont != 0) {
+        previous = SelectObject(dc, ownFont);
+    } else {
+        SelectObject(dc, SendMessageA(button, 0x0031, 0, 0));
+    }
+    string text = textOf(window, id);
+    if (isTab && chosen) {
+        // The chosen tab has an accent underline a little wider than its text, with rounded ends.
+        Point size = {};
+        GetTextExtentPoint32A(dc, text, text.toBytes().length as int, out size);
+        int width = size.x + px(24, d);
+        if (width > area.right - area.left) {
+            width = area.right - area.left;
+        }
+        int thickness = px(3, d);
+        int left = area.left + (area.right - area.left - width) / 2;
+        SetDCBrushColor(dc, accentColour(dark, 0));
+        SelectObject(dc, GetStockObject(18));
+        SelectObject(dc, GetStockObject(8));
+        RoundRect(dc, left, area.bottom - thickness, left + width + 1, area.bottom + 1, thickness, thickness);
+    }
+    Rect textArea = {left: area.left, top: area.top, right: area.right, bottom: area.bottom};
+    if (isTab) {
+        textArea.bottom = area.bottom - px(3, d);
+    }
+    DrawTextA(dc, text, -1, textArea, 0x25);
+    if (ownFont != 0) {
+        SelectObject(dc, previous);
+        DeleteObject(ownFont);
+    }
+    if ((state & 0x10) != 0 && !isTab) {
         int inset = (area.bottom - area.top) / 7;
         Rect ring = {left: area.left + inset, top: area.top + inset, right: area.right - inset,
                      bottom: area.bottom - inset};
@@ -480,56 +578,41 @@ drawCombo(HWND? window, byte[] raw) {
     Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
                  bottom: intAt(raw, 52) as int};
     bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
     HWND? combo = GetDlgItem(window, id);
-    bool hot = (GetWindowLongPtrA(combo, -21) & 1) != 0;
     bool face = (state & 0x1000) != 0;
-    int height = area.bottom - area.top;
     uint ink = textColour(dark);
     if ((state & 4) != 0) {
         ink = mutedColour(dark);
     }
-    SetDCBrushColor(dc, backgroundColour(dark));
-    FillRect(dc, area, GetStockObject(18));
-    SelectObject(dc, GetStockObject(18));
-    if (face) {
-        uint border = neutralBorder(dark);
-        if ((hot || (state & 0x10) != 0) && (state & 4) == 0) {
-            border = accentColour(dark, 0);
-        }
-        SetDCBrushColor(dc, fieldColour(dark));
-        SetDCPenColor(dc, border);
-        SelectObject(dc, GetStockObject(19));
-        RoundRect(dc, area.left, area.top, area.right, area.bottom, height / 3, height / 3);
-        int arm = height / 7;
-        if (arm < 3) {
-            arm = 3;
-        }
-        int thickness = height / 14;
-        if (thickness < 1) {
-            thickness = 1;
-        }
-        int centreX = area.right - (height * 2) / 3;
-        int centreY = area.top + height / 2;
-        long pen = CreatePen(0, thickness, ink);
-        long before = SelectObject(dc, pen);
-        MoveToEx(dc, centreX - arm, centreY - arm / 2, 0);
-        LineTo(dc, centreX, centreY + arm / 2 + 1);
-        LineTo(dc, centreX + arm + 1, centreY - arm / 2);
-        SelectObject(dc, before);
-        DeleteObject(pen);
-    } else if ((state & 1) != 0) {
-        SetDCBrushColor(dc, accentColour(dark, 0));
-        FillRect(dc, area, GetStockObject(18));
+    uint fill = fieldColour(dark);
+    if (!face && (state & 1) != 0) {
+        fill = accentColour(dark, 0);
         ink = onAccent(dark);
-    } else {
-        SetDCBrushColor(dc, fieldColour(dark));
-        FillRect(dc, area, GetStockObject(18));
     }
+    SetDCBrushColor(dc, fill);
+    FillRect(dc, area, GetStockObject(18));
     SetBkMode(dc, 1);
     SetTextColor(dc, ink);
     SelectObject(dc, SendMessageA(combo, 0x0031, 0, 0));
-    Rect textArea = {left: area.left + height / 3, top: area.top, right: area.right - height, bottom: area.bottom};
+    Rect textArea = {left: area.left + px(12, d), top: area.top, right: area.right - px(12, d), bottom: area.bottom};
     DrawTextA(dc, comboText(combo, index), -1, textArea, 0x8024);
+}
+
+// A thin chevron pointing down, centred on (x, y).
+drawChevron(long dc, int x, int y, int d, uint ink) {
+    int arm = px(5, d);
+    int thickness = px(1, d);
+    if (thickness < 1) {
+        thickness = 1;
+    }
+    long pen = CreatePen(0, thickness, ink);
+    long before = SelectObject(dc, pen);
+    MoveToEx(dc, x - arm, y - arm / 2, 0);
+    LineTo(dc, x, y + arm / 2 + 1);
+    LineTo(dc, x + arm + 1, y - arm / 2);
+    SelectObject(dc, before);
+    DeleteObject(pen);
 }
 
 // WM_DRAWITEM for the owner-drawn frame behind an edit: a rounded field, accent border with focus.
@@ -539,23 +622,31 @@ drawFrame(HWND? window, byte[] raw) {
     Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
                  bottom: intAt(raw, 52) as int};
     bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
     long data = GetWindowLongPtrA(GetDlgItem(window, id), -21);
-    bool combo = isComboId(id - 500);
+    int target = id - 500;
+    bool combo = isComboId(target);
     bool focus = (data & 1) != 0;
     bool hot = (data & 2) != 0 && combo;
     bool disabled = (data & 4) != 0;
+    SetDCBrushColor(dc, surfaceFor(dark, target));
+    FillRect(dc, area, GetStockObject(18));
     uint border = neutralBorder(dark);
+    int width = 1;
     if ((focus || hot) && !disabled) {
         border = accentColour(dark, 0);
+        if (focus) {
+            width = px(2, d);
+        }
     }
-    SetDCBrushColor(dc, backgroundColour(dark));
-    FillRect(dc, area, GetStockObject(18));
+    long pen = CreatePen(6, width, border);
+    long oldPen = SelectObject(dc, pen);
     SetDCBrushColor(dc, fieldColour(dark));
-    SetDCPenColor(dc, border);
-    SelectObject(dc, GetStockObject(18));
-    SelectObject(dc, GetStockObject(19));
-    int height = area.bottom - area.top;
-    RoundRect(dc, area.left, area.top, area.right, area.bottom, height / 3, height / 3);
+    long oldBrush = SelectObject(dc, GetStockObject(18));
+    RoundRect(dc, area.left, area.top, area.right, area.bottom, px(14, d), px(14, d));
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
     if (!combo) {
         return;
     }
@@ -565,28 +656,110 @@ drawFrame(HWND? window, byte[] raw) {
     if (disabled) {
         ink = mutedColour(dark);
     }
-    int arm = height / 7;
-    if (arm < 3) {
-        arm = 3;
-    }
-    int thickness = height / 14;
+    drawChevron(dc, area.right - px(20, d), area.top + (area.bottom - area.top) / 2, d, ink);
+    SetBkMode(dc, 1);
+    SetTextColor(dc, ink);
+    SelectObject(dc, SendMessageA(GetDlgItem(window, target), 0x0031, 0, 0));
+    Rect textArea = {left: area.left + px(12, d), top: area.top, right: area.right - px(36, d), bottom: area.bottom};
+    DrawTextA(dc, comboText(GetDlgItem(window, target), ((data >> 8) as int) - 1), -1, textArea, 0x8024);
+}
+
+// A section heading: a short rounded accent bar, then the text in the heading font.
+drawHeading(HWND? window, byte[] raw) {
+    int id = intAt(raw, 4) as int;
+    long dc = pointerAt(raw, 32);
+    Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
+                 bottom: intAt(raw, 52) as int};
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
+    SetDCBrushColor(dc, surfaceFor(dark, id));
+    FillRect(dc, area, GetStockObject(18));
+    int barWidth = px(3, d);
+    int barHeight = px(18, d);
+    int barTop = area.top + (area.bottom - area.top - barHeight) / 2;
+    SetDCBrushColor(dc, accentColour(dark, 0));
+    SelectObject(dc, GetStockObject(18));
+    SelectObject(dc, GetStockObject(8));
+    RoundRect(dc, area.left, barTop, area.left + barWidth + 1, barTop + barHeight + 1, barWidth, barWidth);
+    SetBkMode(dc, 1);
+    SetTextColor(dc, textColour(dark));
+    SelectObject(dc, SendMessageA(GetDlgItem(window, id), 0x0031, 0, 0));
+    Rect textArea = {left: area.left + px(14, d), top: area.top, right: area.right, bottom: area.bottom};
+    DrawTextA(dc, textOf(window, id), -1, textArea, 0x8024);
+}
+
+// A colour swatch: a rounded rectangle in the colour held in its user data, with a thin border.
+drawSwatch(HWND? window, byte[] raw) {
+    int id = intAt(raw, 4) as int;
+    long dc = pointerAt(raw, 32);
+    Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
+                 bottom: intAt(raw, 52) as int};
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
+    long data = GetWindowLongPtrA(GetDlgItem(window, id), -21);
+    SetDCBrushColor(dc, surfaceFor(dark, id));
+    FillRect(dc, area, GetStockObject(18));
+    SetDCBrushColor(dc, (data & 0xFFFFFF) as uint);
+    long pen = CreatePen(6, 1, neutralBorder(dark));
+    long oldPen = SelectObject(dc, pen);
+    long oldBrush = SelectObject(dc, GetStockObject(18));
+    RoundRect(dc, area.left, area.top, area.right, area.bottom, px(12, d), px(12, d));
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+}
+
+// The status line: a small circled "i" and then the message in muted text.
+drawStatus(HWND? window, byte[] raw) {
+    int id = intAt(raw, 4) as int;
+    long dc = pointerAt(raw, 32);
+    Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
+                 bottom: intAt(raw, 52) as int};
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
+    uint muted = mutedColour(dark);
+    SetDCBrushColor(dc, surfaceFor(dark, id));
+    FillRect(dc, area, GetStockObject(18));
+    int size = px(18, d);
+    int left = area.left + px(2, d);
+    int top = area.top + (area.bottom - area.top - size) / 2;
+    int thickness = px(1, d);
     if (thickness < 1) {
         thickness = 1;
     }
-    int centreX = area.right - (height * 2) / 3;
-    int centreY = area.top + height / 2;
-    long pen = CreatePen(0, thickness, ink);
-    long before = SelectObject(dc, pen);
-    MoveToEx(dc, centreX - arm, centreY - arm / 2, 0);
-    LineTo(dc, centreX, centreY + arm / 2 + 1);
-    LineTo(dc, centreX + arm + 1, centreY - arm / 2);
-    SelectObject(dc, before);
+    long pen = CreatePen(6, thickness, muted);
+    long oldPen = SelectObject(dc, pen);
+    long oldBrush = SelectObject(dc, GetStockObject(5));
+    Ellipse(dc, left, top, left + size, top + size);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
     DeleteObject(pen);
     SetBkMode(dc, 1);
-    SetTextColor(dc, ink);
-    SelectObject(dc, SendMessageA(GetDlgItem(window, id - 500), 0x0031, 0, 0));
-    Rect textArea = {left: area.left + height / 3, top: area.top, right: area.right - height, bottom: area.bottom};
-    DrawTextA(dc, comboText(GetDlgItem(window, id - 500), ((data >> 8) as int) - 1), -1, textArea, 0x8024);
+    SetTextColor(dc, muted);
+    long font = makeFont(window, 8, 600);
+    long previous = SelectObject(dc, font);
+    Rect glyph = {left: left, top: top, right: left + size, bottom: top + size};
+    DrawTextA(dc, "i", 1, glyph, 0x25);
+    SelectObject(dc, previous);
+    DeleteObject(font);
+    SelectObject(dc, SendMessageA(GetDlgItem(window, id), 0x0031, 0, 0));
+    Rect textArea = {left: left + size + px(10, d), top: area.top, right: area.right, bottom: area.bottom};
+    DrawTextA(dc, textOf(window, id), -1, textArea, 0x8024);
+}
+
+// The window background and the rounded card behind the page controls.
+paintBackground(HWND? window, long dc) {
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    int d = dpiOf(window);
+    Rect client = {};
+    GetClientRect(window, out client);
+    SetDCBrushColor(dc, backgroundColour(dark));
+    FillRect(dc, client, GetStockObject(18));
+    SetDCBrushColor(dc, cardColour(dark));
+    SetDCPenColor(dc, cardBorder(dark));
+    SelectObject(dc, GetStockObject(18));
+    SelectObject(dc, GetStockObject(19));
+    RoundRect(dc, px(12, d), px(56, d), px(628, d), px(482, d), px(24, d), px(24, d));
 }
 
 isComboId(int id) -> bool {
@@ -612,10 +785,19 @@ drawItem(HWND? window, HWND? item) {
     byte[] raw = new byte[64];
     memmove(raw, item, 64);
     long kind = intAt(raw, 0);
+    long id = intAt(raw, 4);
     if (kind == 3) {
         drawCombo(window, raw);
     } else if (kind == 5) {
-        drawFrame(window, raw);
+        if (id == idStatus()) {
+            drawStatus(window, raw);
+        } else if (id >= 2020 && id < 2024) {
+            drawSwatch(window, raw);
+        } else if (id < 9000 && id % 1000 >= 200 && id % 1000 < 210) {
+            drawHeading(window, raw);
+        } else {
+            drawFrame(window, raw);
+        }
     } else {
         drawButton(window, raw);
     }
@@ -633,7 +815,7 @@ measureItem(HWND? window, HWND? item) {
     if (dpi == 0) {
         dpi = 96;
     }
-    int height = px(26, dpi as int);
+    int height = px(28, dpi as int);
     raw[16] = (height & 255) as byte;
     raw[17] = ((height >> 8) & 255) as byte;
     memcpy(item, raw, 32);
@@ -694,38 +876,13 @@ rescale(HWND? window, int oldDpi, int newDpi) {
     }
 }
 
-// Fill of an ordinary button: level 0 resting, 1 pointer over, 2 pressed; 3 is a tab with the pointer
-// over it and 4 a pressed tab.
-neutralColour(bool dark, int level) -> uint {
-    if (dark) {
-        if (level == 2 || level == 4) {
-            return 0x262626;
-        } else if (level == 1) {
-            return 0x383838;
-        }
-        return 0x2D2D2D;
-    }
-    if (level == 2 || level == 4) {
-        return 0xE6E6E6;
-    } else if (level == 1) {
-        return 0xF6F6F6;
-    } else if (level == 3) {
-        return 0xE9E9E9;
-    }
-    return 0xFFFFFF;
-}
-
-neutralBorder(bool dark) -> uint {
-    if (dark) {
-        return 0x4D4D4D;
-    }
-    return 0xD1D1D1;
-}
-
 // The window procedure.
 wndProc(HWND? window, uint message, long wparam, HWND? lparam) -> long {
     if (message == 0x0138 || message == 0x0133 || message == 0x0134 || message == 0x0135) {
         return paintControl(window, message, wparam, lparam);
+    } else if (message == 0x0014) {
+        paintBackground(window, wparam);
+        return 1;
     } else if (message == 0x002B) {
         drawItem(window, lparam);
         return 1;
@@ -748,11 +905,6 @@ wndProc(HWND? window, uint message, long wparam, HWND? lparam) -> long {
     return DefWindowProcA(window, message, wparam, lparam);
 }
 
-// Scales a layout number written for 96 dpi.
-px(int value, int d) -> int {
-    return (value * d + 48) / 96;
-}
-
 // A child control. Coordinates are at 96 dpi; the font and theme are applied to all of them later.
 make(HWND? parent, int d, string className, string text, int style, uint exStyle, int x, int y, int w, int h,
      int id) {
@@ -765,32 +917,39 @@ label(HWND? parent, int d, string text, int x, int y, int w, int id) {
 }
 
 heading(HWND? parent, int d, string text, int x, int y, int id) {
-    make(parent, d, "STATIC", text, 0, 0, x, y, 568, 24, id);
+    make(parent, d, "STATIC", text, 0xD, 0, x, y, 568, 26, id);
 }
 
 edit(HWND? parent, int d, int x, int y, int w, int id, bool masked) {
     // A frame (owner-drawn, id + 500) gives the rounded field; the edit is a borderless one-line box
-    // inside it, 8 px in from each side and centred vertically, so the text has a clear margin.
-    make(parent, d, "STATIC", "", 0xD, 0, x, y, w, 28, id + 500);
+    // inside it, 10 px in from each side and centred vertically, so the text has a clear margin.
+    make(parent, d, "STATIC", "", 0xD, 0, x, y, w, 30, id + 500);
     int style = 0x10000 | 0x80;
     if (masked) {
         style = style | 0x20;
     }
-    make(parent, d, "EDIT", "", style, 0, x + 8, y + 5, w - 16, 18, id);
+    make(parent, d, "EDIT", "", style, 0, x + 10, y + 5, w - 20, 20, id);
+}
+
+// Makes an edit take digits only and at most `limit` of them.
+numeric(HWND? parent, int id, int limit) {
+    HWND? field = GetDlgItem(parent, id);
+    SetWindowLongPtrA(field, -16, GetWindowLongPtrA(field, -16) | 0x2000);
+    SendMessageA(field, 0x00C5, limit, 0);
 }
 
 combo(HWND? parent, int d, int x, int y, int w, int id) {
     // CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, clipped by the overlay that covers it
     make(parent, d, "COMBOBOX", "", 0x10000 | 0x200000 | 3 | 0x10 | 0x200 | 0x4000000, 0, x, y, w, 200, id);
     sizeCombo(GetDlgItem(parent, id), d);
-    make(parent, d, "STATIC", "", 0xD | 0x4000000, 0, x, y, w, 24, id + 500);
+    make(parent, d, "STATIC", "", 0xD | 0x4000000, 0, x, y, w, 30, id + 500);
     syncOverlay(parent, id);
 }
 
 // Heights of the closed face (-1) and of a dropdown row.
 sizeCombo(HWND? combo, int d) {
-    SendMessageA(combo, 0x0153, -1, px(24, d));
-    SendMessageA(combo, 0x0153, 0, px(26, d));
+    SendMessageA(combo, 0x0153, -1, px(26, d));
+    SendMessageA(combo, 0x0153, 0, px(28, d));
 }
 
 button(HWND? parent, int d, string text, int x, int y, int w, int id) {
@@ -878,76 +1037,80 @@ fieldValue(JsonObject config, int i) -> string {
 
 // The row of a field on the Connections page: two fields per row.
 fieldRowY(int i) -> int {
-    int[] rows = [90, 180, 222, 264, 360];
+    int[] rows = [106, 194, 238, 282, 374];
     return rows[i / 2];
 }
 
 createControls(HWND? window, int d) {
     // The page tabs are three owner-drawn flat buttons: the tab control cannot take a dark theme.
     string[] pages = ["Connections", "Panel", "Mappings"];
-    int[] widths = [120, 90, 110];
+    int[] widths = [128, 104, 120];
     int tabX = 16;
     for (int i = 0; i < 3; i++) {
-        make(window, d, "BUTTON", pages[i], 0x10000 | 0xB, 0, tabX, 12, widths[i], 34, 9010 + i);
+        make(window, d, "BUTTON", pages[i], 0x10000 | 0xB, 0, tabX, 8, widths[i], 40, 9010 + i);
         tabX = tabX + widths[i] + 8;
     }
 
-    heading(window, d, "MIDI", 16, 60, 1200);
-    heading(window, d, "Home Assistant (MQTT)", 16, 150, 1201);
-    heading(window, d, "Discord", 16, 330, 1202);
+    heading(window, d, "MIDI", 36, 72, 1200);
+    heading(window, d, "Home Assistant (MQTT)", 36, 160, 1201);
+    heading(window, d, "Discord", 36, 340, 1202);
     for (int i = 0; i < fieldCount(); i++) {
         int y = fieldRowY(i);
         if (i % 2 == 0) {
-            label(window, d, fieldLabel(i), 16, y + 5, 96, 1100 + i);
-            edit(window, d, 116, y, 180, 1000 + i, i == 5 || i == 9);
+            label(window, d, fieldLabel(i), 36, y + 5, 90, 1100 + i);
+            edit(window, d, 130, y, 190, 1000 + i, i == 5 || i == 9);
         } else {
-            label(window, d, fieldLabel(i), 320, y + 5, 104, 1100 + i);
-            edit(window, d, 428, y, 156, 1000 + i, i == 5 || i == 9);
+            label(window, d, fieldLabel(i), 344, y + 5, 100, 1100 + i);
+            edit(window, d, 448, y, 156, 1000 + i, i == 5 || i == 9);
         }
     }
+    numeric(window, 1003, 5);
 
-    heading(window, d, "Fader LED colours", 16, 60, 2200);
+    heading(window, d, "Fader LED colours", 36, 72, 2200);
     string[] channels = ["Red", "Green", "Blue"];
     for (int c = 0; c < 3; c++) {
-        label(window, d, channels[c], 120 + c * 70, 92, 62, 2120 + c);
+        label(window, d, channels[c], 140 + c * 96, 106, 74, 2120 + c);
     }
     for (int i = 0; i < 4; i++) {
-        int y = 116 + i * 40;
-        label(window, d, "Fader {i + 1}", 16, y + 5, 96, 2100 + i);
+        int y = 128 + i * 40;
+        label(window, d, "Fader {i + 1}", 36, y + 5, 80, 2100 + i);
         for (int c = 0; c < 3; c++) {
-            edit(window, d, 120 + c * 70, y, 62, 2000 + i * 3 + c, false);
+            edit(window, d, 130 + c * 96, y, 84, 2000 + i * 3 + c, false);
+            numeric(window, 2000 + i * 3 + c, 3);
         }
-        make(window, d, "STATIC", "", 0x800000, 0, 340, y, 44, 28, 2020 + i);
-        button(window, d, "Choose...", 394, y - 2, 110, 2030 + i);
+        make(window, d, "STATIC", "", 0xD, 0, 424, y, 56, 30, 2020 + i);
+        button(window, d, "Choose...", 496, y - 1, 108, 2030 + i);
     }
-    heading(window, d, "Encoder modes", 16, 288, 2201);
+    heading(window, d, "Encoder modes", 36, 296, 2201);
     for (int i = 0; i < 4; i++) {
-        int y = 320 + i * 34;
-        label(window, d, "Encoder {i + 1}", 16, y + 5, 96, 2110 + i);
-        combo(window, d, 120, y, 220, 2040 + i);
+        int y = 328 + i * 36;
+        label(window, d, "Encoder {i + 1}", 36, y + 5, 90, 2110 + i);
+        combo(window, d, 130, y, 276, 2040 + i);
         fillCombo(window, 2040 + i, rules.modeNames());
     }
 
-    heading(window, d, "Mappings", 16, 60, 3200);
-    make(window, d, "LISTBOX", "", 0x10000 | 0x200000 | 0x100 | 1, 0x200, 16, 90, 568, 150, idList());
-    label(window, d, "Control", 16, 257, 70, 3100);
-    combo(window, d, 90, 252, 150, idControl());
+    heading(window, d, "Mappings", 36, 72, 3200);
+    make(window, d, "STATIC", "", 0xD, 0, 36, 104, 568, 140, idList() + 500);
+    make(window, d, "LISTBOX", "", 0x10000 | 0x200000 | 0x100 | 1, 0, 44, 110, 552, 128, idList());
+    heading(window, d, "Edit mapping", 36, 256, 3201);
+    label(window, d, "Control", 36, 293, 60, 3100);
+    combo(window, d, 100, 288, 150, idControl());
     fillCombo(window, idControl(), mapping.controlNames());
-    label(window, d, "Gesture", 264, 257, 60, 3101);
-    combo(window, d, 328, 252, 150, idGesture());
+    label(window, d, "Gesture", 274, 293, 60, 3101);
+    combo(window, d, 338, 288, 150, idGesture());
     fillCombo(window, idGesture(), mapping.gestureNames());
-    label(window, d, "Action", 16, 295, 70, 3102);
-    combo(window, d, 90, 290, 260, idAction());
-    label(window, d, "Targets", 16, 333, 70, 3103);
-    edit(window, d, 90, 328, 494, idTargets(), false);
-    label(window, d, "Executable names separated by commas, e.g. spotify.exe, steam.exe", 90, 362, 494, idHint());
-    button(window, d, "Add", 16, 392, 100, idAdd());
-    button(window, d, "Update selected", 124, 392, 140, idUpdate());
-    button(window, d, "Remove selected", 272, 392, 140, idRemove());
+    label(window, d, "Action", 36, 331, 60, 3102);
+    combo(window, d, 100, 326, 260, idAction());
+    label(window, d, "Targets", 36, 369, 60, 3103);
+    edit(window, d, 100, 364, 504, idTargets(), false);
+    label(window, d, "Executable names separated by commas, e.g. spotify.exe, steam.exe", 100, 400, 504, idHint());
+    button(window, d, "Add", 36, 424, 100, idAdd());
+    button(window, d, "Update selected", 144, 424, 140, idUpdate());
+    button(window, d, "Remove selected", 292, 424, 140, idRemove());
 
-    make(window, d, "STATIC", "", 0, 0, 16, 474, 350, 36, idStatus());
-    make(window, d, "BUTTON", "Save", 0x10000 | 0xB, 0, 376, 472, 100, 32, idSave());
-    button(window, d, "Close", 484, 472, 100, idClose());
+    make(window, d, "STATIC", "", 0xD, 0, 16, 498, 392, 36, idStatus());
+    make(window, d, "BUTTON", "Save", 0x10000 | 0xB, 0, 416, 498, 100, 36, idSave());
+    make(window, d, "BUTTON", "Close", 0x10000 | 0xB, 0, 528, 498, 100, 36, idClose());
 }
 
 // Applied to every child by EnumChildWindows.
@@ -977,11 +1140,6 @@ themeOf(HWND? control, long mode) -> int {
             SetWindowTheme(control, "DarkMode_CFD", 0);
         } else if (kind == "ListBox" || kind == "Button" || kind == "SysTabControl32") {
             SetWindowTheme(control, "DarkMode_Explorer", 0);
-            if (kind == "ListBox") {
-                SetWindowLongPtrA(control, -20, GetWindowLongPtrA(control, -20) & 0xFFFFFDFFL);
-                SetWindowLongPtrA(control, -16, GetWindowLongPtrA(control, -16) | 0x800000);
-                SetWindowPos(control, null, 0, 0, 0, 0, 0x27);
-            }
         }
     } else if (kind == "ListBox") {
         SetWindowTheme(control, "Explorer", 0);
@@ -1015,12 +1173,14 @@ hasFont(HWND? window, string face) -> bool {
 
 // Body font (9 pt) on every control, a 600-weight 16 px font on the section headings.
 applyFonts(HWND? window, int dpi, bool dark) {
-    string face = "Segoe UI";
-    if (hasFont(window, "Segoe UI Variable Text")) {
-        face = "Segoe UI Variable Text";
+    long user = GetWindowLongPtrA(window, -21) & 0xFFFFFFFBL;
+    bool variable = hasFont(window, "Segoe UI Variable Text");
+    if (variable) {
+        user = user | 4;
     }
-    long body = createFont(0 - (9 * dpi + 36) / 72, 400, face);
-    long title = createFont(0 - (16 * dpi + 48) / 96, 600, face);
+    SetWindowLongPtrA(window, -21, user);
+    long body = makeFont(window, 10, 400);
+    long title = makeFont(window, 13, 600);
     EnumChildWindows(window, (control, font) -> setFontOf(control, font), body);
     long mode = 0;
     if (dark) {
@@ -1373,6 +1533,13 @@ onCommand(HWND? window, State state, int id, int code) {
         // out of range).
         state.dirty = true;
         if (id >= 2000 && id < 2012) {
+            // A channel above 255 is rewritten to 255 at once, with the caret at the end.
+            string typed = textOf(window, id);
+            string clamped = rules.clampChannel(typed);
+            if (clamped != typed) {
+                setText(window, id, clamped);
+                SendMessageA(GetDlgItem(window, id), 0x00B1, 3, 3);
+            }
             refreshSwatch(window, (id - 2000) / 3);
         }
     } else if (id >= 2040 && id < 2044 && code == 1) {
@@ -1555,7 +1722,7 @@ run(Path directory, int startPage) -> int {
     WndClass cls = {size: WndClass.byteSize, proc: wndProc, instance: instance, cursor: LoadCursorA(0, 32512),
                     background: CreateSolidBrush(backgroundColour(dark)), className: "DeckControllerSettings"};
     RegisterClassExA(cls);
-    Rect frame = {right: px(600, dpi), bottom: px(520, dpi)};
+    Rect frame = {right: px(640, dpi), bottom: px(550, dpi)};
     AdjustWindowRectExForDpi(out frame, 0x02CA0000, 0, 0, dpi as uint);
     int width = frame.right - frame.left;
     int height = frame.bottom - frame.top;
@@ -1590,6 +1757,8 @@ run(Path directory, int startPage) -> int {
     ShowWindow(window, 5);
     UpdateWindow(window);
     SetFocus(GetDlgItem(window, firstField(startPage)));
+    InvalidateRect(window, 0, 1);
+    UpdateWindow(window);
 
     Msg msg = {};
     while (GetMessageA(out msg, null, 0, 0) > 0) {

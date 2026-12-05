@@ -1,0 +1,25 @@
+import @std.testing;
+import rules;
+
+test "a channel above 255 is clamped to 255" {
+    try testing.assertEqual(rules.clampChannel("256"), "255");
+    try testing.assertEqual(rules.clampChannel("300"), "255");
+    try testing.assertEqual(rules.clampChannel("999"), "255");
+    try testing.assertEqual(rules.clampChannel("2550"), "255");
+}
+
+test "a channel in range, empty or partial is left as typed" {
+    try testing.assertEqual(rules.clampChannel("255"), "255");
+    try testing.assertEqual(rules.clampChannel("25"), "25");
+    try testing.assertEqual(rules.clampChannel("0"), "0");
+    try testing.assertEqual(rules.clampChannel(""), "");
+    try testing.assertEqual(rules.clampChannel("007"), "007");
+}
+
+test "text that is not a number is not touched by the clamp" {
+    try testing.assertEqual(rules.clampChannel("abc"), "abc");
+}
+
+test "a clamped channel passes the save-time check" {
+    try testing.assertEqual(rules.checkChannel("Red", rules.clampChannel("400")), "");
+}

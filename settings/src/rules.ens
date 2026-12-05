@@ -23,6 +23,17 @@ export checkChannel(string name, string text) -> string {
     return "";
 }
 
+// What a colour channel edit should show after a keystroke: a number above 255 becomes "255", anything
+// else (empty text, in-range numbers with their leading zeros, text that is not a number) is kept as
+// typed. The edit takes digits only, so a negative value cannot arrive.
+export clampChannel(string text) -> string {
+    long? value = parse.parseLong(text.trim());
+    if (value != null && value > 255) {
+        return "255";
+    }
+    return text;
+}
+
 export checkMode(string mode) -> string {
     for (string known in modeNames()) {
         if (known == mode) {
