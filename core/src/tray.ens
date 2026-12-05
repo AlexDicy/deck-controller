@@ -265,7 +265,14 @@ export run((shared (int) -> void) handle) -> int {
     }
     long icon = makeIcon();
     SetWindowLongPtrA(window, -21, icon);
-    if (Shell_NotifyIconA(0, notifyData(window, icon, true)) == 0) {
+    // At logon the daemon can start before Explorer has made the taskbar, which refuses the icon, so
+    // it keeps asking for a while.
+    int added = Shell_NotifyIconA(0, notifyData(window, icon, true));
+    for (int attempt = 0; added == 0 && attempt < 240 && !quitRequested(); attempt++) {
+        Sleep(500);
+        added = Shell_NotifyIconA(0, notifyData(window, icon, true));
+    }
+    if (added == 0) {
         DestroyWindow(window);
         DestroyIcon(icon);
         return 3;
