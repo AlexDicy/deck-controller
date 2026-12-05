@@ -1,0 +1,92 @@
+// What each control of the deck does, read from the `mappings` list of `deck.json`.
+//
+// A mapping names a control (`button1` to `button4`, `fader1` to `fader4`), for a button the gesture
+// that triggers it (`press` or `longPress`), the action, and for the actions that need them the
+// executables it applies to:
+//
+//   {"control": "button1", "gesture": "press",     "action": "discord.toggleMute"}
+//   {"control": "button1", "gesture": "longPress", "action": "discord.toggleDeafen"}
+//   {"control": "button2", "gesture": "press",     "action": "app.toggleMute", "targets": ["spotify.exe"]}
+//   {"control": "button4", "gesture": "press",     "action": "leds.toggle"}
+//   {"control": "fader1",  "action": "app.volume",  "targets": ["Discord.exe"]}
+//
+// Everything here is pure, so the rules are testable without a deck.
+import Json from @std.json;
+import JsonArray from @std.json;
+import JsonObject from @std.json;
+import List from @std.collections.list;
+
+export final class Mapping {
+    export string control;
+    export string gesture;
+    export string action;
+    export string[] targets;
+
+    export constructor(this.control, this.gesture, this.action, this.targets);
+}
+
+// The name a control goes by. An older file called a button after its encoder, `encoder1`, which is
+// the same control as `button1`.
+export normalizeControl(string name) -> string {
+    if (name.length == 8 && name.startsWith("encoder")) {
+        return "button" + name.substring(7);
+    }
+    return name;
+}
+
+// Every well-formed mapping in the list, in file order. An entry with no control or no action is
+// skipped rather than refused, so a hand-edited file never stops the daemon. A button's gesture
+// defaults to a press, and a fader has none.
+export parse(JsonArray listed) -> List<Mapping> {
+    let found = new List<Mapping>();
+    for (Json item in listed) {
+        JsonObject? entry = item.asObject();
+        if (entry == null) {
+            continue;
+        }
+        string control = normalizeControl(entry.get("control")?.asString() ?? "");
+        string action = entry.get("action")?.asString() ?? "";
+        if (control.isEmpty() || action.isEmpty()) {
+            continue;
+        }
+        string gesture = "";
+        if (control.startsWith("button")) {
+            gesture = entry.get("gesture")?.asString() ?? "press";
+        }
+        let names = new List<string>();
+        JsonArray? given = entry.get("targets")?.asArray();
+        if (given != null) {
+            for (Json target in given) {
+                string? name = target.asString();
+                if (name != null && !name.isEmpty()) {
+                    names.push(name);
+                }
+            }
+        }
+        found.push(new Mapping(control, gesture, action, names.toArray()));
+    }
+    return found;
+}
+
+// The mappings for `control`. An empty `gesture` matches any, which is what a fader wants.
+export forControl(List<Mapping> all, string control, string gesture) -> List<Mapping> {
+    let matching = new List<Mapping>();
+    for (Mapping mapping in all) {
+        if (mapping.control == control && (gesture.isEmpty() || mapping.gesture == gesture)) {
+            matching.push(mapping);
+        }
+    }
+    return matching;
+}
+
+// Whether `control` has anything to do on a long press, which decides if a press must wait to find
+// out how long it lasts.
+export hasLongPress(List<Mapping> all, string control) -> bool {
+    return forControl(all, control, "longPress").length() > 0;
+}
+
+// A fader's position, 0 to 127, as a volume percentage, rounded to the nearest whole percent.
+export faderPercent(int value) -> int {
+    int clamped = value < 0 ? 0 : (value > 127 ? 127 : value);
+    return (clamped * 100 + 63) / 127;
+}

@@ -42,6 +42,8 @@ import native;
 import positions;
 import midiin;
 import clock;
+import mapping;
+import Mapping from mapping;
 import Ef44 from ef44;
 import HMIDIOUT from native;
 import HWND from native;
@@ -314,6 +316,28 @@ openDiscordSession(string clientId, string token) -> HANDLE? {
     return pipe;
 }
 
+// Toggles the mute of every executable in `targets` together: it mutes them all when any is audible
+// and unmutes them otherwise, so one press always leaves them all in the same state. Returns how many
+// sessions it touched.
+toggleAppMute(string[] targets) -> int {
+    bool anyAudible = false;
+    for (Session session in mixer.sessions()) {
+        for (string target in targets) {
+            if (volume.sameName(session.name, target) && !session.muted) {
+                anyAudible = true;
+            }
+        }
+    }
+    int touched = 0;
+    for (string target in targets) {
+        int changed = mixer.setMute(target, anyAudible);
+        if (changed > 0) {
+            touched = touched + changed;
+        }
+    }
+    return touched;
+}
+
 // Puts back the level the deck remembers for any session that has just appeared, which is what
 // recovers an application whose update made Windows forget. `seen` holds the processes present on the
 // previous pass; the result replaces it.
@@ -390,6 +414,7 @@ export runDaemon() -> int {
 
     let layout = deck.loadOrCreateDeck();
     int[] controllers = layout.controllers();
+    List<Mapping> mappings = mapping.parse(layout.mappings());
     LedDeck leds = ledDeck();
     int[] places = positions.load(8);
     string[] encoderModes = [layout.encoderMode(0), layout.encoderMode(1), layout.encoderMode(2),
@@ -411,6 +436,8 @@ export runDaemon() -> int {
     List<long> seen = new List<long>();
     long[] pressedAt = new long[4];
     bool[] longFired = new bool[4];
+    bool[] volumePending = new bool[4];
+    long[] volumeAt = new long[4];
     bool deckWasUp = false;
     int running = 1;
     while (running == 1) {
@@ -625,6 +652,7 @@ export runDaemon() -> int {
             // so a fader swept quickly does not flood the broker.
             int[] latest = new int[8];
             int[] steps = new int[4];
+            let fired = new List<Mapping>();
             for (int i = 0; i < 8; i++) {
                 latest[i] = -1;
             }
@@ -660,35 +688,65 @@ export runDaemon() -> int {
                             publishEvent(sock, buttonTopic, "release");
                             pressedAt[i] = 0;
                             if (longFired[i]) {
-                                // The hold already deafened, while the button was still down.
+                                // The hold already acted, while the button was still down.
                                 longFired[i] = false;
-                            } else if (i == layout.stateElement()) {
-                                // A short press mutes, unless the deck is deafened, in which case it
-                                // is the quick way back: it only turns deafen off. A release with no
-                                // press seen, because the profile only reports the release, counts as
-                                // a short press too.
-                                if (deafened) {
-                                    deafened = false;
-                                    log("deck: press while deafened, deafen off");
-                                } else {
-                                    muted = !muted;
-                                    log("deck: press, mute={muted}");
+                            } else {
+                                // A release with no press seen, because the profile only reports the
+                                // release, counts as a short press too.
+                                for (Mapping found in mapping.forControl(mappings, "button{i + 1}",
+                                        "press")) {
+                                    fired.push(found);
                                 }
-                                changed = true;
                             }
                         }
                     }
                 }
                 raw = ef44.next();
             }
-            // A button held long enough deafens as soon as the time is up, not when it is let go.
+            // A button with something to do on a long press does it as soon as the time is up, while it
+            // is still held, not when it is let go.
             for (int i = 0; i < 4; i++) {
-                if (pressedAt[i] > 0 && !longFired[i] && i == layout.stateElement()
-                        && (now as long) - pressedAt[i] >= 600) {
+                if (pressedAt[i] > 0 && !longFired[i] && (now as long) - pressedAt[i] >= 600
+                        && mapping.hasLongPress(mappings, "button{i + 1}")) {
                     longFired[i] = true;
+                    for (Mapping found in mapping.forControl(mappings, "button{i + 1}", "longPress")) {
+                        fired.push(found);
+                    }
+                }
+            }
+            for (Mapping fire in fired) {
+                if (fire.action == "discord.toggleMute") {
+                    // A short press mutes, unless the deck is deafened, in which case it is the quick
+                    // way back: it only turns deafen off.
+                    if (deafened) {
+                        deafened = false;
+                        log("deck: {fire.control} while deafened, deafen off");
+                    } else {
+                        muted = !muted;
+                        log("deck: {fire.control}, mute={muted}");
+                    }
+                    changed = true;
+                } else if (fire.action == "discord.toggleDeafen") {
                     deafened = !deafened;
                     changed = true;
-                    log("deck: long press, deafen={deafened}");
+                    log("deck: {fire.control}, deafen={deafened}");
+                } else if (fire.action == "app.toggleMute") {
+                    int touched = toggleAppMute(fire.targets);
+                    log("deck: {fire.control} toggled mute on {touched} session(s)");
+                } else if (fire.action == "leds.toggle") {
+                    ledsOn = !ledsOn;
+                    positions.remember("ledsOn", ledsOn ? 1 : 0);
+                    syncLevels(leds, places, brightness);
+                    ef44.send(ledsOn ? leds.restore() : leds.blank());
+                    if (ledsOn) {
+                        ef44.send(stateMessages(muted, deafened, brightness));
+                    }
+                    byte[] ledState = mqtt.publishText(ha.stateTopic(base, "led"), ledsOn ? "ON" : "OFF",
+                        true);
+                    send(sock, ledState, ledState.length as int, 0);
+                    log("deck: {fire.control}, LEDs {ledsOn ? "on" : "off"}");
+                } else {
+                    log("deck: the action '{fire.action}' on {fire.control} is not one this version knows");
                 }
             }
             for (int i = 0; i < 8; i++) {
@@ -710,6 +768,35 @@ export runDaemon() -> int {
                         leds.setOne(i, level);
                     }
                     ef44.send([led.controlMessage(layout.channel(), controllers[i], level)]);
+                }
+                // A fader bound to applications sets their volume as it moves. The level is stored only
+                // once the fader has stopped, below, rather than on every step.
+                if (i >= 4) {
+                    for (Mapping bound in mapping.forControl(mappings, "fader{i - 3}", "")) {
+                        if (bound.action != "app.volume") {
+                            continue;
+                        }
+                        int percent = mapping.faderPercent(latest[i]);
+                        for (string target in bound.targets) {
+                            mixer.setVolume(target, percent);
+                        }
+                        volumePending[i - 4] = true;
+                        volumeAt[i - 4] = now as long;
+                    }
+                }
+            }
+            for (int j = 0; j < 4; j++) {
+                if (!volumePending[j] || (now as long) - volumeAt[j] < 500) {
+                    continue;
+                }
+                volumePending[j] = false;
+                for (Mapping bound in mapping.forControl(mappings, "fader{j + 1}", "")) {
+                    if (bound.action != "app.volume") {
+                        continue;
+                    }
+                    for (string target in bound.targets) {
+                        volume.rememberLevel(target, mapping.faderPercent(places[4 + j]));
+                    }
                 }
             }
             // An encoder in a relative mode reports how far it turned. That goes out as it is, for an

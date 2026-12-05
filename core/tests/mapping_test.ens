@@ -1,0 +1,89 @@
+import @std.testing;
+import JsonArray from @std.json;
+import JsonObject from @std.json;
+import JsonString from @std.json;
+import List from @std.collections.list;
+import mapping;
+import Mapping from mapping;
+
+// One mapping object as it appears in the file. An empty gesture or no targets leaves that key out.
+entry(string control, string gesture, string action, string[] targets) -> JsonObject {
+    JsonObject object = new JsonObject();
+    if (!control.isEmpty()) {
+        object.set("control", new JsonString(control));
+    }
+    if (!gesture.isEmpty()) {
+        object.set("gesture", new JsonString(gesture));
+    }
+    if (!action.isEmpty()) {
+        object.set("action", new JsonString(action));
+    }
+    if (targets.length > 0) {
+        JsonArray names = new JsonArray();
+        for (string name in targets) {
+            names.push(new JsonString(name));
+        }
+        object.set("targets", names);
+    }
+    return object;
+}
+
+test "a button mapping keeps its control, gesture, action and targets" {
+    JsonArray listed = new JsonArray();
+    listed.push(entry("button2", "longPress", "app.toggleMute", ["a.exe", "b.exe"]));
+    let all = mapping.parse(listed);
+    try testing.assertEqual(all.length(), 1);
+    try testing.assertEqual(all.get(0).control, "button2");
+    try testing.assertEqual(all.get(0).gesture, "longPress");
+    try testing.assertEqual(all.get(0).action, "app.toggleMute");
+    try testing.assertEqual(all.get(0).targets.length, 2);
+    try testing.assertEqual(all.get(0).targets[1], "b.exe");
+}
+
+test "an older encoder name is the button of the same number" {
+    try testing.assertEqual(mapping.normalizeControl("encoder1"), "button1");
+    try testing.assertEqual(mapping.normalizeControl("encoder4"), "button4");
+    try testing.assertEqual(mapping.normalizeControl("fader2"), "fader2");
+    JsonArray listed = new JsonArray();
+    listed.push(entry("encoder1", "press", "discord.toggleMute", []));
+    try testing.assertEqual(mapping.parse(listed).get(0).control, "button1");
+}
+
+test "a button without a gesture is a press, and a fader has none" {
+    JsonArray listed = new JsonArray();
+    listed.push(entry("button3", "", "leds.toggle", []));
+    listed.push(entry("fader1", "press", "app.volume", []));
+    let all = mapping.parse(listed);
+    try testing.assertEqual(all.get(0).gesture, "press");
+    try testing.assertEqual(all.get(1).gesture, "");
+}
+
+test "an entry with no control or no action is skipped" {
+    JsonArray listed = new JsonArray();
+    listed.push(entry("", "", "leds.toggle", []));
+    listed.push(entry("button1", "", "", []));
+    listed.push(entry("button1", "", "leds.toggle", []));
+    try testing.assertEqual(mapping.parse(listed).length(), 1);
+}
+
+test "the mappings of one control and gesture are found in order" {
+    JsonArray listed = new JsonArray();
+    listed.push(entry("button1", "press", "x", []));
+    listed.push(entry("button1", "longPress", "y", []));
+    listed.push(entry("button1", "press", "z", []));
+    let all = mapping.parse(listed);
+    let presses = mapping.forControl(all, "button1", "press");
+    try testing.assertEqual(presses.length(), 2);
+    try testing.assertEqual(presses.get(1).action, "z");
+    try testing.assertEqual(mapping.forControl(all, "button1", "").length(), 3);
+    try testing.assertEqual(mapping.hasLongPress(all, "button1"), true);
+    try testing.assertEqual(mapping.hasLongPress(all, "button2"), false);
+}
+
+test "a fader position becomes a rounded percentage" {
+    try testing.assertEqual(mapping.faderPercent(0), 0);
+    try testing.assertEqual(mapping.faderPercent(127), 100);
+    try testing.assertEqual(mapping.faderPercent(64), 50);
+    try testing.assertEqual(mapping.faderPercent(200), 100);
+    try testing.assertEqual(mapping.faderPercent(-5), 0);
+}

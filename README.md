@@ -5,9 +5,10 @@ Written in [Ens](../ens).
 
 ## Status
 
-Early: the daemon bridges Discord, Home Assistant, the EF44's LEDs and per-application volume. It
-builds on Ens 0.19, where a C callback can receive an Ens function. MIDI input and the native
-settings window are the work that remains. See `PLAN.md` for the findings and phases.
+Working: the daemon bridges Discord, Home Assistant, the EF44's controls and LEDs, and
+per-application volume. It reads the EF44's MIDI input through an Ens callback, survives the device
+being unplugged and Discord not running, and runs from a per-user logon task. The native settings
+window is the work that remains. See `PLAN.md` for the findings and phases.
 
 ## Layout
 
@@ -71,8 +72,45 @@ Two files live in `%APPDATA%\deck-controller\` (roaming), and the first run writ
 ./deckcontroller-cli.exe config-show    # print the resolved settings
 ```
 
-Edit `deck.json` to retune colours or remap a control; the daemon reads it on every repaint, so a
-change takes effect without a restart.
+The daemon reads `deck.json` and `config.json` when it starts, so restart `DeckController.exe` after
+editing either. (The state colours are the exception: they are read on every repaint.) Besides these
+files it keeps `positions.json` (where each control last was, plus the LED brightness and on/off
+state) and `volume.json` (the level each application should have), and writes `deck.log`.
+
+## Controls
+
+Faders are `fader1`..`fader4`, encoder buttons `button1`..`button4`. The `mappings` list in
+`deck.json` says what each one does:
+
+```json
+"mappings": [
+  { "control": "button1", "gesture": "press",     "action": "discord.toggleMute" },
+  { "control": "button1", "gesture": "longPress", "action": "discord.toggleDeafen" },
+  { "control": "button2", "gesture": "press",     "action": "app.toggleMute", "targets": ["spotify.exe"] },
+  { "control": "button4", "gesture": "press",     "action": "leds.toggle" },
+  { "control": "fader1",  "action": "app.volume", "targets": ["Discord.exe"] },
+  { "control": "fader2",  "action": "app.volume", "targets": ["steam.exe", "cs2.exe"] }
+]
+```
+
+| Action | For | Does |
+| --- | --- | --- |
+| `discord.toggleMute` | button | toggles mute; while deafened it only turns deafen off |
+| `discord.toggleDeafen` | button | toggles deafen |
+| `app.toggleMute` | button | mutes every listed executable, or unmutes them if any is already muted |
+| `leds.toggle` | button | switches the LEDs off and back on, as the Home Assistant switch does |
+| `app.volume` | fader | sets the volume of every listed executable to the fader's position |
+
+A `longPress` acts once the button has been held 600 ms, while it is still down; a button with no
+`longPress` mapping acts when released. A fader's volume is stored a moment after it stops moving, so an
+application that restarts gets its level back. `encoder1` is still read as `button1`.
+
+Encoders report to Home Assistant as an `Encoder N` number, and as an `Encoder N turn` event with a
+signed `step` attribute. Set `encoderModes` (`absolute`, `binOffset`, `twosComplement`, one per
+encoder) to match each encoder's mode in the Grid profile.
+
+The Grid profile needs the receive script in `profile/midi-rx.lua`, with "Sync LED intensity" and
+"Update intensity automatically" off, because the daemon sets each LED's colour and level itself.
 
 ## Probe mode
 
@@ -98,13 +136,14 @@ The current `main.ens` is a diagnostic tool. Each argument runs one probe:
 ```
 
 Per-user and at logon, with no administrator rights, because Discord IPC lives in the user's
-session. The task runs `controller.exe run`, is hidden, has no execution time limit, and restarts
-three times a minute apart if it exits. `tools/autostart.ps1` defines the task, so it lives in one
+session. The task runs `DeckController.exe`, is hidden, has no execution time limit, and restarts
+three times a minute apart if it exits. Only one daemon runs at a time: a second one logs that and
+stops. `tools/autostart.ps1` defines the task, so it lives in one
 place rather than being duplicated in the binary; the command exits non-zero when it fails.
 
 ## Environment
 
-- Windows x64, `ens` 0.18 on PATH.
+- Windows x64, `ens` 0.19, with the 0.19 toolchain ahead of any older `ens` on PATH.
 - Links `winmm`, `ws2_32`, `user32`; `kernel32`, `shell32` and the C runtime are linked by default.
   Non-default libraries are resolved by lld-link from the installed Windows SDK / Visual Studio, or
   from the folders `LIB` names.

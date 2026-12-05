@@ -18,7 +18,7 @@ export volumeFile() -> Path {
 
 // Whether two names match, ignoring ASCII case. A session's name is whatever Windows reports, which
 // need not match the spelling in the file.
-sameName(string left, string right) -> bool {
+export sameName(string left, string right) -> bool {
     if (left.length != right.length) {
         return false;
     }

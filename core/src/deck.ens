@@ -191,12 +191,12 @@ export final class Deck {
 
         JsonArray mappings = new JsonArray();
         JsonObject press = new JsonObject();
-        press.set("control", new JsonString("encoder1"));
+        press.set("control", new JsonString("button1"));
         press.set("gesture", new JsonString("press"));
         press.set("action", new JsonString("discord.toggleMute"));
         mappings.push(press);
         JsonObject held = new JsonObject();
-        held.set("control", new JsonString("encoder1"));
+        held.set("control", new JsonString("button1"));
         held.set("gesture", new JsonString("longPress"));
         held.set("action", new JsonString("discord.toggleDeafen"));
         mappings.push(held);
