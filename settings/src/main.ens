@@ -141,6 +141,8 @@ external from user32 {
     GetDpiForSystem() -> uint;
     AdjustWindowRectExForDpi(out Rect rect, uint style, int menu, uint exStyle, uint dpi) -> int;
     GetSystemMetrics(int index) -> int;
+    CreateIconFromResourceEx(byte[] bits, uint size, int icon, uint version, int width, int height,
+                             uint flags) -> long;
     GetCursorPos(out Point point) -> int;
     GetWindowRect(HWND? window, out Rect rect) -> int;
     GetDC(HWND? window) -> long;
@@ -1692,6 +1694,14 @@ systemIsDark() -> bool {
     return result == 0 && data == 0;
 }
 
+// The window icon at the size `metric` asks the system for, from the PNG embedded in the program.
+windowIcon(int metric) -> long {
+    byte[] picture = (embed "../assets/icon.png").toArray();
+    int size = GetSystemMetrics(metric);
+    // 0x30000 is the version a PNG icon image is declared with.
+    return CreateIconFromResourceEx(picture, picture.length as uint, 1, 0x30000, size, size, 0);
+}
+
 run(Path directory, int startPage) -> int {
     SetProcessDpiAwarenessContext(-4);
     bool styled = enableVisualStyles();
@@ -1719,7 +1729,8 @@ run(Path directory, int startPage) -> int {
     InitCommonControlsEx(controls);
 
     long instance = GetModuleHandleA(0);
-    WndClass cls = {size: WndClass.byteSize, proc: wndProc, instance: instance, cursor: LoadCursorA(0, 32512),
+    WndClass cls = {size: WndClass.byteSize, proc: wndProc, instance: instance, icon: windowIcon(11),
+                    smallIcon: windowIcon(49), cursor: LoadCursorA(0, 32512),
                     background: CreateSolidBrush(backgroundColour(dark)), className: "DeckControllerSettings"};
     RegisterClassExA(cls);
     Rect frame = {right: px(640, dpi), bottom: px(550, dpi)};

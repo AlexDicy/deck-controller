@@ -22,13 +22,7 @@ test "the tip is written when the icon is added and left out when it is removed"
     try testing.assertEqual(removed[40] as int, 0);
 }
 
-test "the icon is a disc: opaque in the middle, clear in the corners, white at the notch" {
-    byte[] pixels = tray.iconPixels();
-    try testing.assertEqual(pixels.length, 4096);
-    int middle = (16 * 32 + 16) * 4;
-    try testing.assertEqual(pixels[middle + 3] as int, 255);
-    try testing.assertEqual(pixels[middle + 2] as int, 76);
-    try testing.assertEqual(pixels[3] as int, 0);
-    int notch = (8 * 32 + 16) * 4;
-    try testing.assertEqual(pixels[notch + 2] as int, 255);
+test "the icon is made from an embedded PNG" {
+    bytes picture = tray.iconPicture();
+    try testing.assertEqual(picture.slice(0, 4), bytes.of([0x89, 'P', 'N', 'G']));
 }

@@ -59,8 +59,9 @@ external from user32 {
     DestroyMenu(long menu) -> int;
     GetCursorPos(out Point point) -> int;
     SetForegroundWindow(long window) -> int;
-    CreateIcon(long instance, int width, int height, byte planes, byte bitsPerPixel, byte[] andBits,
-               byte[] xorBits) -> long;
+    CreateIconFromResourceEx(byte[] bits, uint size, int icon, uint version, int width, int height,
+                             uint flags) -> long;
+    GetSystemMetrics(int index) -> int;
     DestroyIcon(long icon) -> int;
 }
 
@@ -159,46 +160,17 @@ export notifyData(long window, long icon, bool withIcon) -> byte[] {
     return data;
 }
 
-// The icon's 32 by 32 pixels, blue disc with a white notch near the top like an encoder's marker,
-// as blue, green, red and alpha bytes. Each pixel takes four samples, so the edge is smooth.
-export iconPixels() -> byte[] {
-    byte[] pixels = new byte[4096];
-    for (int y = 0; y < 32; y++) {
-        for (int x = 0; x < 32; x++) {
-            int inDisc = 0;
-            int inNotch = 0;
-            for (int sampleY = 1; sampleY <= 3; sampleY += 2) {
-                for (int sampleX = 1; sampleX <= 3; sampleX += 2) {
-                    // Quarter-pixel units: the disc is centred on (64, 64) with radius 60, the notch
-                    // on (64, 32) with radius 12.
-                    int dx = x * 4 + sampleX - 64;
-                    int dy = y * 4 + sampleY - 64;
-                    if (dx * dx + dy * dy <= 3600) {
-                        inDisc++;
-                        int ny = y * 4 + sampleY - 32;
-                        if (dx * dx + ny * ny <= 144) {
-                            inNotch++;
-                        }
-                    }
-                }
-            }
-            int at = (y * 32 + x) * 4;
-            if (inDisc == 0) {
-                continue;
-            }
-            int plain = inDisc - inNotch;
-            // Blue is (255, 141, 76) in blue, green, red order; white is 255 throughout.
-            pixels[at] = 255 as byte;
-            pixels[at + 1] = ((plain * 141 + inNotch * 255) / inDisc) as byte;
-            pixels[at + 2] = ((plain * 76 + inNotch * 255) / inDisc) as byte;
-            pixels[at + 3] = (inDisc * 255 / 4) as byte;
-        }
-    }
-    return pixels;
+// The PNG the icon is made from, embedded in the program.
+export iconPicture() -> bytes {
+    return embed "../assets/tray.png";
 }
 
-makeIcon(long instance) -> long {
-    return CreateIcon(instance, 32, 32, 1 as byte, 32 as byte, new byte[128], iconPixels());
+// The icon, at the size the notification area draws it.
+makeIcon() -> long {
+    byte[] picture = iconPicture().toArray();
+    int size = GetSystemMetrics(49);
+    // 0x30000 is the version a PNG icon image is declared with.
+    return CreateIconFromResourceEx(picture, picture.length as uint, 1, 0x30000, size, size, 0);
 }
 
 // Shows the menu at the cursor and posts what was chosen to this thread's queue.
@@ -265,7 +237,7 @@ export run((shared (int) -> void) handle) -> int {
     if (window == 0) {
         return 2;
     }
-    long icon = makeIcon(instance);
+    long icon = makeIcon();
     SetWindowLongPtrA(window, -21, icon);
     if (Shell_NotifyIconA(0, notifyData(window, icon, true)) == 0) {
         DestroyWindow(window);
