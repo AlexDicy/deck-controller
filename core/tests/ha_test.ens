@@ -79,12 +79,3 @@ test "the payload is one line of valid JSON" {
     try testing.assertTrue(text.startsWith("\{"));
     try testing.assertTrue(text.endsWith("\}"));
 }
-
-test "an encoder step sensor forces an update so every click reaches an automation" {
-    JsonObject device = ha.deviceBlock("EF44", "ef44");
-    JsonObject config = parsed(ha.stepSensorConfig("Encoder 1 step", "ef44_encoder1_step", "ef44",
-        "encoder1_step", device));
-    try testing.assertEqual(config.get("force_update")?.asBool(), true);
-    try testing.assertEqual(config.get("state_topic")?.asString(), "ef44/encoder1_step/state");
-    try testing.assertTrue(config.get("command_topic") == null);
-}

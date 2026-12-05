@@ -32,6 +32,7 @@ import JsonObject from @std.json;
 import Json from @std.json;
 import JsonError from @std.json;
 import JsonBool from @std.json;
+import JsonNumber from @std.json;
 import JsonString from @std.json;
 import Frame from mqtt;
 import PacketKind from mqtt;
@@ -272,6 +273,16 @@ publishNumber(long sock, string topic, int value) {
     send(sock, packet, packet.length as int, 0);
 }
 
+// Publishes one turn of an encoder: its direction as the event, and the signed step, larger when it
+// was turned faster, as an attribute of it.
+publishTurn(long sock, string topic, int step) {
+    JsonObject body = new JsonObject();
+    body.set("event_type", new JsonString(step > 0 ? "clockwise" : "counterclockwise"));
+    body.set("step", JsonNumber.of(step as long));
+    byte[] packet = mqtt.publishText(topic, body.toString(), false);
+    send(sock, packet, packet.length as int, 0);
+}
+
 // Publishes one button event. Events are moments, so they are not retained.
 publishEvent(long sock, string topic, string kind) {
     JsonObject body = new JsonObject();
@@ -459,10 +470,17 @@ export runDaemon() -> int {
                 ha.numberConfig("Encoder {i}", "ef44_" + encoderId, base, encoderId, 0, 127, 1, "box",
                     device), true);
             send(sock, encoderPacket, encoderPacket.length as int, 0);
-            string stepId = "encoder{i}_step";
-            byte[] stepPacket = mqtt.publishText(ha.discoveryTopic(prefix, "sensor", node, stepId),
-                ha.stepSensorConfig("Encoder {i} step", "ef44_" + stepId, base, stepId, device), true);
-            send(sock, stepPacket, stepPacket.length as int, 0);
+            // Turning a relative encoder is an event: its state is the time of the last turn, so
+            // an automation fires on every click, and the step rides along as an attribute.
+            string turnId = "encoder{i}_turn";
+            byte[] turnConfig = mqtt.publishText(ha.discoveryTopic(prefix, "event", node, turnId),
+                ha.eventConfig("Encoder {i} turn", "ef44_" + turnId, base, turnId,
+                    ["clockwise", "counterclockwise"], device), true);
+            send(sock, turnConfig, turnConfig.length as int, 0);
+            // The step sensor an earlier version published is removed, with an empty retained payload.
+            byte[] oldStep = mqtt.publishText(
+                ha.discoveryTopic(prefix, "sensor", node, "encoder{i}_step"), "", true);
+            send(sock, oldStep, oldStep.length as int, 0);
             string buttonId = "button{i}";
             byte[] buttonPacket = mqtt.publishText(
                 ha.discoveryTopic(prefix, "event", node, buttonId),
@@ -705,9 +723,7 @@ export runDaemon() -> int {
                 total = total < 0 ? 0 : (total > 127 ? 127 : total);
                 places[i] = total;
                 placesChanged = true;
-                byte[] turnPacket = mqtt.publishText(ha.stateTopic(base, "encoder{i + 1}_step"),
-                    steps[i].toString(), false);
-                send(sock, turnPacket, turnPacket.length as int, 0);
+                publishTurn(sock, ha.stateTopic(base, "encoder{i + 1}_turn"), steps[i]);
                 publishNumber(sock, ha.stateTopic(base, "encoder{i + 1}"), total);
             }
             if (placesChanged && now >= nextSave) {
