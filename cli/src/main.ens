@@ -867,6 +867,7 @@ main() -> int {
         "led-set" -> ledSet(),
         "led-rgb" -> bridge.ledRgb(),
         "autostart" -> result = autostart(),
+        "settings" -> result = bridge.openSettings(),
         "midi-in" -> result = midiInProbe(),
         "mix-list" -> result = mixList(),
         "mix-set" -> result = mixSet(),

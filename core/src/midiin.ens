@@ -79,6 +79,7 @@ export final class MidiInput {
         if (index < 0) {
             return -1;
         }
+        this.drain();
         HMIDIIN? opened = null;
         uint result = midiInOpen(out opened, index as uint, (device, message, instance, first, second) -> {
             // 0x3C3 is a short message, 0x3C2 the device closing.
@@ -100,6 +101,14 @@ export final class MidiInput {
         return 0;
     }
 
+    // Throws away everything waiting on the queue.
+    drain() {
+        long stale = midiq_pop();
+        while (stale >= 0) {
+            stale = midiq_pop();
+        }
+    }
+
     // The oldest message waiting, or -1.
     export next() -> long {
         return midiq_pop();
@@ -111,6 +120,9 @@ export final class MidiInput {
             midiInStop(current);
             midiInReset(current);
             midiInClose(current);
+            // Closing sends a close notice for this handle onto the queue. Left there, the next handle
+            // would read it as its own and think the device had gone.
+            this.drain();
         }
         this.handle = null;
     }

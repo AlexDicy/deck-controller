@@ -72,8 +72,8 @@ Two files live in `%APPDATA%\deck-controller\` (roaming), and the first run writ
 ./deckcontroller-cli.exe config-show    # print the resolved settings
 ```
 
-The daemon reads `deck.json` and `config.json` when it starts, so restart `DeckController.exe` after
-editing either. (The state colours are the exception: they are read on every repaint.) Besides these
+The daemon reads `deck.json` and `config.json` and picks up a saved change within a couple of seconds, so
+no restart is needed. Besides these
 files it keeps `positions.json` (where each control last was, plus the LED brightness and on/off
 state) and `volume.json` (the level each application should have), and writes `deck.log`.
 
@@ -111,6 +111,16 @@ encoder) to match each encoder's mode in the Grid profile.
 
 The Grid profile needs the receive script in `profile/midi-rx.lua`, with "Sync LED intensity" and
 "Update intensity automatically" off, because the daemon sets each LED's colour and level itself.
+
+## Settings window
+
+`DeckControllerSettings.exe` is a native window for the same two files: the connections, the four
+fader colours, the encoder modes and the mappings. It keeps every key it does not edit, validates before it
+writes, and saves atomically. `deckcontroller-cli.exe settings` opens it.
+
+A running daemon watches `deck.json` and `config.json` every two seconds. A saved change to the deck file
+(mappings, colours, encoder modes) is applied at once; a change to the configuration reconnects MQTT and
+the EF44 with the new values, and reconnects Discord only if its client id or token changed.
 
 ## Probe mode
 

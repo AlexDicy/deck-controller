@@ -7,6 +7,7 @@ package deck.core {
     native ws2_32;
     native wininet;
     native ole32;
+    native shell32;
     native mixer {
         windows "tools/mixer";
     }

@@ -6,6 +6,7 @@ import StringBuilder from @std.text.stringbuilder;
 import Atomic from @std.tasks;
 import List from @std.collections.list;
 import config;
+import Config from config;
 import midi;
 import led;
 import LedDeck from led;
@@ -72,6 +73,7 @@ external from libc {
                   long left) -> int;
     Sleep(uint milliseconds);
     GetTickCount64() -> ulong;
+    ShellExecuteA(long window, string verb, string file, long parameters, long directory, int show) -> long;
     CreateMutexA(HANDLE? attributes, int initialOwner, string name) -> HANDLE?;
     GetLastError() -> uint;
     SetLastError(uint code);
@@ -301,8 +303,8 @@ openDiscordSession(string clientId, string token) -> HANDLE? {
         return null;
     }
     HANDLE pipe = opened;
-    discordRoundTrip(pipe, discord.handshake(clientId), 200);
-    string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 100);
+    discordRoundTrip(pipe, discord.handshake(clientId), 100);
+    string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 60);
     if (discord.eventOf(auth ?? "") == "ERROR") {
         log("discord: the token was refused: {auth ?? ""}");
         CloseHandle(pipe);
@@ -311,7 +313,7 @@ openDiscordSession(string clientId, string token) -> HANDLE? {
     // Without this subscription Discord never volunteers a change, so a keyboard mute would be
     // invisible to Home Assistant.
     string? subscribed = discordRoundTrip(pipe,
-        discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 100);
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 60);
     log("discord: subscribed, event '{discord.eventOf(subscribed ?? "")}'");
     return pipe;
 }
@@ -380,12 +382,45 @@ export ledDeck() -> LedDeck {
     return new LedDeck(layout.channel(), layout.controllers());
 }
 
+// The text of a file, or an empty string when it is missing or cannot be read. Used to notice that a
+// file changed.
+fileText(Path file) -> string {
+    if (!file.exists()) {
+        return "";
+    }
+    return try file.readText();
+} catch (FileSystemError problem) {
+    return "";
+}
+
+// Starts the settings window, DeckControllerSettings.exe in the folder this program runs from. Zero
+// when it was started.
+export openSettings() -> int {
+    Path? here = environment.executablePath();
+    Path? folder = here?.parent();
+    if (folder == null) {
+        log("could not tell where this program is, so the settings window cannot be found");
+        return 1;
+    }
+    Path target = folder.join("DeckControllerSettings.exe");
+    if (!target.exists()) {
+        log("{target} is not there; build it with build.cmd");
+        return 1;
+    }
+    long started = ShellExecuteA(0, "open", target.toString(), 0, 0, 1);
+    if (started <= 32) {
+        log("could not start {target} (ShellExecute returned {started})");
+        return 1;
+    }
+    return 0;
+}
+
 // Runs the bridge until stopped. Three things can be missing at any moment and none of them stops the
 // others: the broker, Discord, and the deck. Each is looked for again on its own schedule, and the
 // loop turns over every few milliseconds so the deck's controls reach Home Assistant promptly. This
 // is what the logon task starts.
 export runDaemon() -> int {
-    let settings = config.loadOrCreate();
+    Config settings = config.loadOrCreate();
     string host = settings.mqttHost();
     string base = settings.mqttBaseTopic();
     string prefix = settings.mqttDiscoveryPrefix();
@@ -412,7 +447,7 @@ export runDaemon() -> int {
     string brightnessTopic = ha.commandTopic(base, "brightness");
     string ledTopic = ha.commandTopic(base, "led");
 
-    let layout = deck.loadOrCreateDeck();
+    Deck layout = deck.loadOrCreateDeck();
     int[] controllers = layout.controllers();
     List<Mapping> mappings = mapping.parse(layout.mappings());
     LedDeck leds = ledDeck();
@@ -421,7 +456,11 @@ export runDaemon() -> int {
         layout.encoderMode(3)];
     ulong nextSave = 0;
     bool placesChanged = false;
-    let ef44 = new Ef44(settings.midiInPort(), settings.midiOutPort());
+    Ef44 ef44 = new Ef44(settings.midiInPort(), settings.midiOutPort());
+    string deckText = fileText(deck.deckFile());
+    string configText = fileText(config.configFile());
+    ulong nextWatch = 0;
+    bool reloadConfig = false;
 
     byte[] startup = new byte[512];
     if (WSAStartup(514, startup) != 0) {
@@ -439,8 +478,39 @@ export runDaemon() -> int {
     bool[] volumePending = new bool[4];
     long[] volumeAt = new long[4];
     bool deckWasUp = false;
+    HANDLE? pipe = null;
     int running = 1;
     while (running == 1) {
+        if (reloadConfig) {
+            reloadConfig = false;
+            settings = config.loadOrCreate();
+            // Discord's connection is only dropped when what it was made with changed. Reconnecting
+            // it costs seconds, during which the deck would not answer.
+            if (settings.discordClientId() != clientId || settings.discordAccessToken() != token) {
+                HANDLE? stale = pipe;
+                if (stale != null) {
+                    CloseHandle(stale);
+                }
+                pipe = null;
+            }
+            host = settings.mqttHost();
+            base = settings.mqttBaseTopic();
+            prefix = settings.mqttDiscoveryPrefix();
+            token = settings.discordAccessToken();
+            clientId = settings.discordClientId();
+            device = ha.deviceBlock(settings.deviceName(), node);
+            muteTopic = ha.commandTopic(base, "mute");
+            deafTopic = ha.commandTopic(base, "deaf");
+            muteState = ha.stateTopic(base, "mute");
+            deafState = ha.stateTopic(base, "deaf");
+            brightnessTopic = ha.commandTopic(base, "brightness");
+            ledTopic = ha.commandTopic(base, "led");
+            // The deck is opened by port name, so a new name means a new connection to it.
+            ef44.disconnect();
+            ef44 = new Ef44(settings.midiInPort(), settings.midiOutPort());
+            deckWasUp = false;
+            log("config: the new settings are in use");
+        }
         long sock = socket(2, 1, 0);
         string service = settings.mqttPort().toString();
         if (WSAConnectByNameA(sock, host, service, 0, 0, 0, 0, 0, 0) == 0) {
@@ -526,7 +596,6 @@ export runDaemon() -> int {
         publishSwitch(sock, deafState, deafened);
         log("mqtt: connected, discovery published, listening on {base}/+/set");
 
-        HANDLE? pipe = null;
         bool discordLogged = false;
         ulong now = GetTickCount64();
         ulong nextPing = now + 20000;
@@ -548,6 +617,37 @@ export runDaemon() -> int {
                     alive = false;
                 }
                 nextPing = now + 20000;
+            }
+
+            // The settings window saves into these two files. A change to the deck file is applied at
+            // once; a change to the configuration reconnects with the new values.
+            if (now >= nextWatch) {
+                nextWatch = now + 2000;
+                string freshDeck = fileText(deck.deckFile());
+                if (freshDeck != deckText) {
+                    deckText = freshDeck;
+                    layout = deck.loadOrCreateDeck();
+                    controllers = layout.controllers();
+                    mappings = mapping.parse(layout.mappings());
+                    encoderModes = [layout.encoderMode(0), layout.encoderMode(1), layout.encoderMode(2),
+                        layout.encoderMode(3)];
+                    leds = ledDeck();
+                    for (int i = 0; i < 4; i++) {
+                        pressedAt[i] = 0;
+                        longFired[i] = false;
+                    }
+                    if (ef44.isConnected()) {
+                        restoreDeck(ef44, leds, places, ledsOn, muted, deafened, brightness);
+                    }
+                    log("deck.json changed: the mappings, colours and encoder modes are in use");
+                }
+                string freshConfig = fileText(config.configFile());
+                if (freshConfig != configText) {
+                    configText = freshConfig;
+                    reloadConfig = true;
+                    alive = false;
+                    log("config.json changed: reconnecting with the new settings");
+                }
             }
 
             // The deck, looked for again whenever it is missing and noticed when it goes.
@@ -583,7 +683,7 @@ export runDaemon() -> int {
                 } else {
                     pipe = session;
                     discordLogged = false;
-                    string? current = discordRoundTrip(session, discord.getVoiceSettings("d-get"), 100);
+                    string? current = discordRoundTrip(session, discord.getVoiceSettings("d-get"), 40);
                     muted = discord.dataFlag(current ?? "", "mute", false);
                     deafened = discord.dataFlag(current ?? "", "deaf", false);
                     wasMuted = muted;
@@ -896,13 +996,20 @@ export runDaemon() -> int {
                 seen = applyStoredLevels(seen);
             }
         }
-        log("the broker connection dropped; reconnecting in 5s");
-        HANDLE? leaving = pipe;
-        if (leaving != null) {
-            CloseHandle(leaving);
+        if (!reloadConfig) {
+            log("the broker connection dropped; reconnecting in 5s");
+        }
+        if (!reloadConfig) {
+            HANDLE? leaving = pipe;
+            if (leaving != null) {
+                CloseHandle(leaving);
+            }
+            pipe = null;
         }
         closesocket(sock);
-        Sleep(5000);
+        if (!reloadConfig) {
+            Sleep(5000);
+        }
     }
     positions.save(places);
     ef44.disconnect();

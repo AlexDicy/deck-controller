@@ -8,3 +8,5 @@ if errorlevel 1 exit /b 1
 call dev.cmd build cli --output deckcontroller-cli.exe %*
 if errorlevel 1 exit /b 1
 call dev.cmd build gui --output DeckController.exe %*
+if errorlevel 1 exit /b 1
+call dev.cmd build settings --output DeckControllerSettings.exe %*
