@@ -10,4 +10,7 @@ package deck.core {
     native mixer {
         windows "tools/mixer";
     }
+    native midiq {
+        windows "tools/midiq";
+    }
 }

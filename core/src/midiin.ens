@@ -1,0 +1,117 @@
+// MIDI input from the EF44.
+//
+// WinMM delivers input by calling a function on a thread of its own. That function captures nothing,
+// because a function that captures cannot cross to C, so it cannot hold the messages it receives.
+// It pushes them onto a queue in the native helper instead, and the daemon takes them off on its own
+// thread with `next`.
+import StringBuilder from @std.text.stringbuilder;
+
+external type HMIDIIN;
+
+external from winmm {
+    midiInGetNumDevs() -> uint;
+    midiInGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiInOpen(out HMIDIIN? handle, uint id, (shared (HMIDIIN, uint, ulong, ulong, ulong) -> void) callback,
+               ulong instance, uint flags) -> uint;
+    midiInStart(HMIDIIN handle) -> uint;
+    midiInStop(HMIDIIN handle) -> uint;
+    midiInReset(HMIDIIN handle) -> uint;
+    midiInClose(HMIDIIN handle) -> uint;
+}
+
+external from midiq {
+    midiq_push(uint message);
+    midiq_pop() -> long;
+}
+
+// What `next` returns when the device closed its input, which happens when it is unplugged. No short
+// message can have this value: a data byte never has its top bit set.
+export inputClosed() -> long {
+    return 0xFFFFFFFFL;
+}
+
+// The name of the input port at `index`, as the system reports it.
+portName(uint index) -> string {
+    byte[] caps = new byte[256];
+    if (midiInGetDevCapsW(index, caps, 256) != 0) {
+        return "";
+    }
+    let builder = new StringBuilder();
+    long at = 8;
+    while (at + 1 < caps.length) {
+        byte low = caps[at];
+        byte high = caps[at + 1];
+        if (low == 0 && high == 0) {
+            break;
+        }
+        builder.append(low as char);
+        at += 2;
+    }
+    return builder.toString();
+}
+
+// The index of the first input port whose name contains `wanted`, or -1.
+export findPort(string wanted) -> int {
+    uint count = midiInGetNumDevs();
+    for (uint i = 0; i < count; i++) {
+        if (portName(i).contains(wanted)) {
+            return i as int;
+        }
+    }
+    return -1;
+}
+
+export final class MidiInput {
+    HMIDIIN? handle;
+
+    export constructor() {
+        this.handle = null;
+    }
+
+    export isOpen() -> bool {
+        return this.handle != null;
+    }
+
+    // Opens the port whose name contains `wanted` and starts it. Zero means it is listening, -1 that no
+    // such port exists, and anything else is the code WinMM refused with.
+    export open(string wanted) -> int {
+        int index = findPort(wanted);
+        if (index < 0) {
+            return -1;
+        }
+        HMIDIIN? opened = null;
+        uint result = midiInOpen(out opened, index as uint, (device, message, instance, first, second) -> {
+            // 0x3C3 is a short message, 0x3C2 the device closing.
+            if (message == 0x3C3) {
+                midiq_push(first as uint);
+            } else if (message == 0x3C2) {
+                midiq_push(0xFFFFFFFF);
+            }
+        }, 0, 0x30000);
+        if (result != 0 || opened == null) {
+            return result as int;
+        }
+        uint started = midiInStart(opened);
+        if (started != 0) {
+            midiInClose(opened);
+            return started as int;
+        }
+        this.handle = opened;
+        return 0;
+    }
+
+    // The oldest message waiting, or -1.
+    export next() -> long {
+        return midiq_pop();
+    }
+
+    export close() {
+        HMIDIIN? current = this.handle;
+        if (current != null) {
+            midiInStop(current);
+            midiInReset(current);
+            midiInClose(current);
+        }
+        this.handle = null;
+    }
+}

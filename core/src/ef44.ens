@@ -1,0 +1,116 @@
+// The EF44 as the daemon sees it: one input port and one output port, found by name rather than by
+// index because the indexes change whenever a device appears or goes, and opened again whenever the
+// device comes back. Every operation reports a lost device by closing both ports, so the caller only
+// has to ask `isConnected` and call `connect` again later.
+import StringBuilder from @std.text.stringbuilder;
+import midiin;
+import MidiInput from midiin;
+import HMIDIOUT from native;
+
+external from winmm {
+    midiOutGetNumDevs() -> uint;
+    midiOutGetDevCapsW(uint id, byte[] caps, uint size) -> uint;
+    midiOutOpen(out HMIDIOUT? handle, uint id, ulong callback, ulong instance, uint flags) -> uint;
+    midiOutShortMsg(HMIDIOUT handle, uint message) -> uint;
+    midiOutClose(HMIDIOUT handle) -> uint;
+}
+
+// The name of the output port at `index`, as the system reports it.
+outputName(uint index) -> string {
+    byte[] caps = new byte[256];
+    if (midiOutGetDevCapsW(index, caps, 256) != 0) {
+        return "";
+    }
+    let builder = new StringBuilder();
+    long at = 8;
+    while (at + 1 < caps.length) {
+        byte low = caps[at];
+        byte high = caps[at + 1];
+        if (low == 0 && high == 0) {
+            break;
+        }
+        builder.append(low as char);
+        at += 2;
+    }
+    return builder.toString();
+}
+
+findOutput(string wanted) -> int {
+    uint count = midiOutGetNumDevs();
+    for (uint i = 0; i < count; i++) {
+        if (outputName(i).contains(wanted)) {
+            return i as int;
+        }
+    }
+    return -1;
+}
+
+export final class Ef44 {
+    string inputWanted;
+    string outputWanted;
+    MidiInput input;
+    HMIDIOUT? output;
+
+    export constructor(this.inputWanted, this.outputWanted) {
+        this.input = new MidiInput();
+        this.output = null;
+    }
+
+    // Whether both ports are open.
+    export isConnected() -> bool {
+        return this.input.isOpen() && this.output != null;
+    }
+
+    // Opens whichever port is not open. True once both are.
+    export connect() -> bool {
+        if (!this.input.isOpen()) {
+            this.input.open(this.inputWanted);
+        }
+        if (this.output == null) {
+            int index = findOutput(this.outputWanted);
+            if (index >= 0) {
+                HMIDIOUT? opened = null;
+                uint result = midiOutOpen(out opened, index as uint, 0, 0, 0);
+                if (result == 0) {
+                    this.output = opened;
+                }
+            }
+        }
+        return this.isConnected();
+    }
+
+    // Sends the messages in order. False when the device is not there or refused one, in which case
+    // both ports are closed so the next `connect` starts clean.
+    export send(uint[] messages) -> bool {
+        HMIDIOUT? port = this.output;
+        if (port == null) {
+            return false;
+        }
+        for (uint message in messages) {
+            if (midiOutShortMsg(port, message) != 0) {
+                this.disconnect();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The oldest input message, -1 when there is none, or `midiin.inputClosed()`.
+    export next() -> long {
+        return this.input.next();
+    }
+
+    // Whether the system still lists the input port. A device that was unplugged stops being listed.
+    export stillListed() -> bool {
+        return midiin.findPort(this.inputWanted) >= 0;
+    }
+
+    export disconnect() {
+        this.input.close();
+        HMIDIOUT? port = this.output;
+        if (port != null) {
+            midiOutClose(port);
+        }
+        this.output = null;
+    }
+}

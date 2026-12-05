@@ -31,11 +31,14 @@ import JsonObject from @std.json;
 import Json from @std.json;
 import JsonError from @std.json;
 import JsonBool from @std.json;
+import JsonString from @std.json;
 import Frame from mqtt;
 import PacketKind from mqtt;
 import ConnectResult from mqtt;
 import Path from @std.fs;
 import native;
+import midiin;
+import Ef44 from ef44;
 import HMIDIOUT from native;
 import HWND from native;
 import HANDLE from native;
@@ -62,6 +65,7 @@ external from libc {
     PeekNamedPipe(HANDLE handle, long buffer, uint size, long read, out uint available,
                   long left) -> int;
     Sleep(uint milliseconds);
+    GetTickCount64() -> ulong;
     GetLastError() -> uint;
     SetLastError(uint code);
     CloseHandle(HANDLE handle) -> int;
@@ -191,13 +195,11 @@ public openDiscordPipe() -> HANDLE? {
 //     led_value(e, 2, 100)
 //   end
 
-// Paints the state encoder with the colour the deck file names for Discord's state, then re-sends the
-// level Home Assistant asked for, because the profile sets its own intensity when it applies a colour.
-// The deck file is read here rather than cached, so editing it takes effect on the next repaint.
-public showDiscordState(HMIDIOUT? handle, bool muted, bool deafened, int brightness) {
-    if (handle == null) {
-        return;
-    }
+// The messages that paint the state encoder with the colour the deck file names for Discord's state,
+// then re-send the level Home Assistant asked for, because the profile sets its own intensity when it
+// applies a colour. The deck file is read here rather than cached, so editing it takes effect on the
+// next repaint.
+public stateMessages(bool muted, bool deafened, int brightness) -> uint[] {
     let layout = deck.loadOrCreateDeck();
     Rgb colour = layout.liveColour();
     if (deafened) {
@@ -206,12 +208,69 @@ public showDiscordState(HMIDIOUT? handle, bool muted, bool deafened, int brightn
         colour = layout.mutedColour();
     }
     int element = layout.stateElement();
-    sendAll(handle, led.rgbMessages(layout.channel(), element, colour.red, colour.green,
-        colour.blue));
+    let messages = new List<uint>();
+    for (uint message in led.rgbMessages(layout.channel(), element, colour.red, colour.green,
+            colour.blue)) {
+        messages.push(message);
+    }
     int controller = layout.controllerFor(element);
     if (controller >= 0) {
-        sendAll(handle, [led.controlMessage(layout.channel(), controller, brightness)]);
+        messages.push(led.controlMessage(layout.channel(), controller, brightness));
     }
+    return messages.toArray();
+}
+
+public showDiscordState(HMIDIOUT? handle, bool muted, bool deafened, int brightness) {
+    if (handle == null) {
+        return;
+    }
+    sendAll(handle, stateMessages(muted, deafened, brightness));
+}
+
+// Puts the deck back as it should look: the levels it had, or dark when the LEDs were switched off,
+// and the state colour. This is what a deck that was unplugged and came back needs.
+restoreDeck(Ef44 ef44, LedDeck leds, bool ledsOn, bool muted, bool deafened, int brightness) {
+    ef44.send(ledsOn ? leds.restore() : leds.blank());
+    if (ledsOn) {
+        ef44.send(stateMessages(muted, deafened, brightness));
+    }
+}
+
+// Publishes one value, retained, so Home Assistant has the last one after a restart.
+publishNumber(long sock, string topic, int value) {
+    byte[] packet = mqtt.publishText(topic, value.toString(), true);
+    send(sock, packet, packet.length as int, 0);
+}
+
+// Publishes one button event. Events are moments, so they are not retained.
+publishEvent(long sock, string topic, string kind) {
+    JsonObject body = new JsonObject();
+    body.set("event_type", new JsonString(kind));
+    byte[] packet = mqtt.publishText(topic, body.toString(), false);
+    send(sock, packet, packet.length as int, 0);
+}
+
+// Opens Discord's pipe and gets as far as having its voice settings subscribed. Null when Discord is
+// not running or refuses the token, which are both worth trying again later.
+openDiscordSession(string clientId, string token) -> HANDLE? {
+    HANDLE? opened = openDiscordPipe();
+    if (opened == null) {
+        return null;
+    }
+    HANDLE pipe = opened;
+    discordRoundTrip(pipe, discord.handshake(clientId), 200);
+    string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 100);
+    if (discord.eventOf(auth ?? "") == "ERROR") {
+        log("discord: the token was refused: {auth ?? ""}");
+        CloseHandle(pipe);
+        return null;
+    }
+    // Without this subscription Discord never volunteers a change, so a keyboard mute would be
+    // invisible to Home Assistant.
+    string? subscribed = discordRoundTrip(pipe,
+        discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 100);
+    log("discord: subscribed, event '{discord.eventOf(subscribed ?? "")}'");
+    return pipe;
 }
 
 // Puts back the level the deck remembers for any session that has just appeared, which is what
@@ -256,8 +315,10 @@ export ledDeck() -> LedDeck {
     return new LedDeck(layout.channel(), layout.controllers());
 }
 
-// Runs the bridge until stopped, reconnecting whenever either side drops. This is what the logon
-// task starts.
+// Runs the bridge until stopped. Three things can be missing at any moment and none of them stops the
+// others: the broker, Discord, and the deck. Each is looked for again on its own schedule, and the
+// loop turns over every few milliseconds so the deck's controls reach Home Assistant promptly. This
+// is what the logon task starts.
 export runDaemon() -> int {
     let settings = config.loadOrCreate();
     string host = settings.mqttHost();
@@ -278,14 +339,10 @@ export runDaemon() -> int {
     string brightnessTopic = ha.commandTopic(base, "brightness");
     string ledTopic = ha.commandTopic(base, "led");
 
-    // The LEDs, and the out port that drives them. A deck that cannot open the port still bridges
-    // Discord, so this is reported rather than fatal.
+    let layout = deck.loadOrCreateDeck();
+    int[] controllers = layout.controllers();
     LedDeck leds = ledDeck();
-    HMIDIOUT? midi = null;
-    uint midiOpened = midiOutOpen(out midi, 1, 0, 0, 0);
-    if (midiOpened != 0 || midi == null) {
-        log("led: could not open the EF44 output, result {midiOpened}");
-    }
+    let ef44 = new Ef44(settings.midiInPort(), settings.midiOutPort());
 
     byte[] startup = new byte[512];
     if (WSAStartup(514, startup) != 0) {
@@ -294,7 +351,12 @@ export runDaemon() -> int {
     }
 
     int brightness = 100;
+    bool ledsOn = true;
+    bool muted = false;
+    bool deafened = false;
     List<long> seen = new List<long>();
+    long[] pressedAt = new long[4];
+    bool deckWasUp = false;
     int running = 1;
     while (running == 1) {
         long sock = socket(2, 1, 0);
@@ -305,15 +367,19 @@ export runDaemon() -> int {
             Sleep(5000);
             continue;
         }
+        // A short receive timeout is what makes the loop turn over quickly.
         byte[] receiveTimeout = new byte[4];
-        receiveTimeout[0] = 0xD0;
-        receiveTimeout[1] = 0x07;
+        receiveTimeout[0] = 25;
         setsockopt(sock, 0xFFFF, 0x1006, receiveTimeout, 4);
         let incoming = new byte[8192];
         byte[] hello = mqtt.connect(settings.mqttClientId(), settings.mqttUsername(),
             settings.mqttPassword(), settings.mqttKeepAliveSeconds() as long);
         send(sock, hello, hello.length as int, 0);
-        long firstSize = recv(sock, incoming, 8192, 0) as long;
+        // The CONNACK may take longer than one short timeout.
+        long firstSize = 0;
+        for (int attempt = 0; attempt < 80 && firstSize <= 0; attempt++) {
+            firstSize = recv(sock, incoming, 8192, 0) as long;
+        }
         Frame? connack = mqtt.readFrame(incoming, firstSize);
         if (connack == null || mqtt.connectResult(connack) != ConnectResult.Accepted) {
             log("mqtt: the broker refused, retrying in 5s");
@@ -335,57 +401,108 @@ export runDaemon() -> int {
             ha.switchConfig("LED", "ef44_led", base, "led", "ON", "OFF", device), true);
         send(sock, brightnessPacket, brightnessPacket.length as int, 0);
         send(sock, ledPacket, ledPacket.length as int, 0);
-        byte[] ledOn = mqtt.publishText(ha.stateTopic(base, "led"), "ON", true);
-        byte[] brightnessState = mqtt.publishText(ha.stateTopic(base, "brightness"), "100", true);
-        send(sock, ledOn, ledOn.length as int, 0);
-        send(sock, brightnessState, brightnessState.length as int, 0);
+        // The deck's own controls: four faders and four encoders as numbers, four buttons as events.
+        for (int i = 1; i <= 4; i++) {
+            string faderId = "fader{i}";
+            byte[] faderPacket = mqtt.publishText(
+                ha.discoveryTopic(prefix, "number", node, faderId),
+                ha.numberConfig("Fader {i}", "ef44_" + faderId, base, faderId, 0, 127, 1, "slider",
+                    device), true);
+            send(sock, faderPacket, faderPacket.length as int, 0);
+            string encoderId = "encoder{i}";
+            byte[] encoderPacket = mqtt.publishText(
+                ha.discoveryTopic(prefix, "number", node, encoderId),
+                ha.numberConfig("Encoder {i}", "ef44_" + encoderId, base, encoderId, 0, 127, 1, "box",
+                    device), true);
+            send(sock, encoderPacket, encoderPacket.length as int, 0);
+            string buttonId = "button{i}";
+            byte[] buttonPacket = mqtt.publishText(
+                ha.discoveryTopic(prefix, "event", node, buttonId),
+                ha.eventConfig("Button {i}", "ef44_" + buttonId, base, buttonId,
+                    ["press", "release"], device), true);
+            send(sock, buttonPacket, buttonPacket.length as int, 0);
+        }
+        publishNumber(sock, ha.stateTopic(base, "brightness"), brightness);
+        byte[] ledState = mqtt.publishText(ha.stateTopic(base, "led"), ledsOn ? "ON" : "OFF", true);
+        send(sock, ledState, ledState.length as int, 0);
         byte[] online = mqtt.publishText(ha.availabilityTopic(base), "online", true);
         send(sock, online, online.length as int, 0);
         byte[] subscribePacket = mqtt.subscribe(1, base + "/+/set");
         send(sock, subscribePacket, subscribePacket.length as int, 0);
-        log("mqtt: connected, discovery published, listening on {base}/+/set");
-
-        HANDLE? opened = openDiscordPipe();
-        if (opened == null) {
-            log("discord: not running, retrying in 5s");
-            closesocket(sock);
-            Sleep(5000);
-            continue;
-        }
-        HANDLE pipe = opened;
-        discordRoundTrip(pipe, discord.handshake(clientId), 200);
-        string? auth = discordRoundTrip(pipe, discord.authenticate(token, "d-auth"), 100);
-        if (discord.eventOf(auth ?? "") == "ERROR") {
-            log("discord: the token was refused: {auth ?? ""}");
-            CloseHandle(pipe);
-            closesocket(sock);
-            Sleep(5000);
-            continue;
-        }
-        // Without this subscription Discord never volunteers a change, so a keyboard mute would be
-        // invisible to Home Assistant.
-        string? subscribed = discordRoundTrip(pipe,
-            discord.subscribe("VOICE_SETTINGS_UPDATE", "d-sub"), 100);
-        log("discord: subscribed, event '{discord.eventOf(subscribed ?? "")}'");
-        string? current = discordRoundTrip(pipe, discord.getVoiceSettings("d-get"), 100);
-        bool muted = discord.dataFlag(current ?? "", "mute", false);
-        bool deafened = discord.dataFlag(current ?? "", "deaf", false);
         publishSwitch(sock, muteState, muted);
         publishSwitch(sock, deafState, deafened);
-        showDiscordState(midi, muted, deafened, brightness);
-        log("discord: connected, mute={muted} deaf={deafened}");
+        log("mqtt: connected, discovery published, listening on {base}/+/set");
 
+        HANDLE? pipe = null;
+        bool discordLogged = false;
+        ulong now = GetTickCount64();
+        ulong nextPing = now + 20000;
+        ulong nextDiscord = now;
+        ulong nextDevice = now;
+        ulong nextListed = now + 2000;
+        ulong nextLevels = now;
+        byte[] buffer = new byte[4096];
         bool alive = true;
-        int rounds = 0;
         while (alive) {
-            rounds = rounds + 1;
-            if (rounds % 10 == 0) {
+            now = GetTickCount64();
+            bool changed = false;
+            bool wasMuted = muted;
+            bool wasDeafened = deafened;
+
+            if (now >= nextPing) {
                 byte[] ping = mqtt.pingRequest();
                 if (send(sock, ping, 2, 0) <= 0) {
                     alive = false;
                 }
+                nextPing = now + 20000;
             }
-            byte[] buffer = new byte[4096];
+
+            // The deck, looked for again whenever it is missing and noticed when it goes.
+            if (ef44.isConnected() && now >= nextListed) {
+                nextListed = now + 2000;
+                if (!ef44.stillListed()) {
+                    ef44.disconnect();
+                }
+            }
+            if (!ef44.isConnected() && now >= nextDevice) {
+                nextDevice = now + 3000;
+                if (ef44.connect()) {
+                    deckWasUp = true;
+                    nextListed = now + 2000;
+                    log("ef44: connected");
+                    restoreDeck(ef44, leds, ledsOn, muted, deafened, brightness);
+                }
+            }
+            if (deckWasUp && !ef44.isConnected()) {
+                deckWasUp = false;
+                log("ef44: disconnected, looking for it every 3s");
+            }
+
+            // Discord, tried again every few seconds while it is missing.
+            if (pipe == null && now >= nextDiscord) {
+                nextDiscord = now + 5000;
+                HANDLE? session = openDiscordSession(clientId, token);
+                if (session == null) {
+                    if (!discordLogged) {
+                        log("discord: not running or not accepting, trying again every 5s");
+                        discordLogged = true;
+                    }
+                } else {
+                    pipe = session;
+                    discordLogged = false;
+                    string? current = discordRoundTrip(session, discord.getVoiceSettings("d-get"), 100);
+                    muted = discord.dataFlag(current ?? "", "mute", false);
+                    deafened = discord.dataFlag(current ?? "", "deaf", false);
+                    wasMuted = muted;
+                    wasDeafened = deafened;
+                    publishSwitch(sock, muteState, muted);
+                    publishSwitch(sock, deafState, deafened);
+                    ef44.send(stateMessages(muted, deafened, brightness));
+                    log("discord: connected, mute={muted} deaf={deafened}");
+                }
+            }
+
+            // Whatever Home Assistant sent.
             int got = recv(sock, buffer, 4096, 0);
             if (got == 0) {
                 alive = false;
@@ -394,7 +511,6 @@ export runDaemon() -> int {
                     alive = false;
                 }
             } else {
-                bool changed = false;
                 for (Frame frame in framesIn(buffer, got as long)) {
                     if (!mqtt.isKind(frame, PacketKind.Publish)) {
                         continue;
@@ -414,88 +530,168 @@ export runDaemon() -> int {
                         long? percent = parse.parseLong(payload);
                         if (percent != null) {
                             brightness = percent as int;
-                            if (midi != null) {
-                                sendAll(midi, leds.setAll(brightness));
-                                showDiscordState(midi, muted, deafened, brightness);
-                            }
+                            ef44.send(leds.setAll(brightness));
+                            ef44.send(stateMessages(muted, deafened, brightness));
+                            publishNumber(sock, ha.stateTopic(base, "brightness"), brightness);
                             log("led: every LED to {brightness}%");
                         }
                     } else if (topic == ledTopic) {
-                        if (midi != null) {
-                            if (payload == "ON") {
-                                sendAll(midi, leds.restore());
-                                log("led: restored");
-                            } else {
-                                sendAll(midi, leds.blank());
-                                log("led: blanked");
+                        ledsOn = payload == "ON";
+                        ef44.send(ledsOn ? leds.restore() : leds.blank());
+                        if (ledsOn) {
+                            ef44.send(stateMessages(muted, deafened, brightness));
+                        }
+                        byte[] ledEcho = mqtt.publishText(ha.stateTopic(base, "led"),
+                            ledsOn ? "ON" : "OFF", true);
+                        send(sock, ledEcho, ledEcho.length as int, 0);
+                        log("led: {ledsOn ? "restored" : "blanked"}");
+                    }
+                }
+            }
+
+            // Whatever the deck sent. Controls are published once per turn with their latest value,
+            // so a fader swept quickly does not flood the broker.
+            int[] latest = new int[8];
+            for (int i = 0; i < 8; i++) {
+                latest[i] = -1;
+            }
+            long raw = ef44.next();
+            while (raw >= 0) {
+                if (raw == midiin.inputClosed()) {
+                    log("ef44: the input closed");
+                    ef44.disconnect();
+                    break;
+                }
+                let parts = midi.decode(raw as uint);
+                int kind = midi.kindOf(parts.status);
+                int number = parts.data1 as int;
+                for (int i = 0; i < controllers.length && i < 8; i++) {
+                    if (controllers[i] != number) {
+                        continue;
+                    }
+                    if (kind == 11) {
+                        latest[i] = parts.data2 as int;
+                    } else if ((kind == 9 || kind == 8) && i < 4) {
+                        string buttonTopic = ha.stateTopic(base, "button{i + 1}");
+                        bool down = kind == 9 && parts.data2 > 0;
+                        if (down) {
+                            pressedAt[i] = now as long;
+                            publishEvent(sock, buttonTopic, "press");
+                        } else {
+                            publishEvent(sock, buttonTopic, "release");
+                            // A press that was never seen, because the profile only reports the
+                            // release, counts as a short one.
+                            long held = pressedAt[i] > 0 ? (now as long) - pressedAt[i] : 0;
+                            pressedAt[i] = 0;
+                            if (i == layout.stateElement()) {
+                                if (held >= 600) {
+                                    deafened = !deafened;
+                                    log("deck: long press, deafen={deafened}");
+                                } else {
+                                    muted = !muted;
+                                    log("deck: press, mute={muted}");
+                                }
+                                changed = true;
                             }
                         }
                     }
                 }
-                if (changed) {
-                    // Deafen implies mute on Discord's side, so a deafened-but-unmuted combination is
-                    // inconsistent and is never worth sending.
+                raw = ef44.next();
+            }
+            for (int i = 0; i < 8; i++) {
+                if (latest[i] < 0) {
+                    continue;
+                }
+                string name = i < 4 ? "encoder{i + 1}" : "fader{i - 3}";
+                publishNumber(sock, ha.stateTopic(base, name), latest[i]);
+            }
+
+            if (changed) {
+                HANDLE? live = pipe;
+                if (live == null) {
+                    // Nothing to apply it to, so put the switches back the way they were.
+                    muted = wasMuted;
+                    deafened = wasDeafened;
+                    publishSwitch(sock, muteState, muted);
+                    publishSwitch(sock, deafState, deafened);
+                    log("discord is not running, so the change was not applied");
+                } else {
+                    // Deafen implies mute on Discord's side, so a deafened-but-unmuted combination
+                    // is inconsistent and is never worth sending.
                     bool wantMute = deafened || muted;
                     JsonObject wanted = new JsonObject();
                     wanted.set("mute", new JsonBool(wantMute));
                     wanted.set("deaf", new JsonBool(deafened));
                     log("discord: setting mute={wantMute} deaf={deafened}");
-                    discordRoundTrip(pipe, discord.setVoiceSettings(wanted, "d-set"), 60);
+                    discordRoundTrip(live, discord.setVoiceSettings(wanted, "d-set"), 60);
                     // Read the truth back rather than assuming the write took.
-                    string? after = discordRoundTrip(pipe, discord.getVoiceSettings("d-after"), 60);
+                    string? after = discordRoundTrip(live, discord.getVoiceSettings("d-after"), 60);
                     if (after != null) {
                         muted = discord.dataFlag(after, "mute", muted);
                         deafened = discord.dataFlag(after, "deaf", deafened);
                     }
                     publishSwitch(sock, muteState, muted);
                     publishSwitch(sock, deafState, deafened);
-                    showDiscordState(midi, muted, deafened, brightness);
+                    ef44.send(stateMessages(muted, deafened, brightness));
                     log("discord: now mute={muted} deaf={deafened} (published)");
                 }
             }
+
             // Updates Discord volunteered, such as muting with the keyboard.
-            uint available = 0;
-            int peeked = PeekNamedPipe(pipe, 0, 0, 0, out available, 0);
-            if (peeked == 0) {
-                log("discord: the pipe closed");
-                alive = false;
-            } else if (available > 0) {
-                byte[] reply = new byte[8192];
-                uint read = 0;
-                ReadFile(pipe, reply, 8192, out read, null);
-                long offset = 0;
-                while (offset < (read as long)) {
-                    Message? message = discord.readMessageAt(reply, offset, read as long);
-                    if (message == null) {
-                        break;
-                    }
-                    string event = discord.eventOf(message.payload);
-                    if (!event.isEmpty()) {
-                        log("discord in: '{event}'");
-                    }
-                    if (event == "VOICE_SETTINGS_UPDATE") {
-                        bool nowMuted = discord.dataFlag(message.payload, "mute", muted);
-                        bool nowDeaf = discord.dataFlag(message.payload, "deaf", deafened);
-                        log("discord: event says mute={nowMuted} deaf={nowDeaf}");
-                        if (nowMuted != muted || nowDeaf != deafened) {
-                            muted = nowMuted;
-                            deafened = nowDeaf;
-                            publishSwitch(sock, muteState, muted);
-                            publishSwitch(sock, deafState, deafened);
-                            showDiscordState(midi, muted, deafened, brightness);
-                            log("discord -> ha: mute={muted} deaf={deafened}");
+            HANDLE? watched = pipe;
+            if (watched != null) {
+                uint available = 0;
+                int peeked = PeekNamedPipe(watched, 0, 0, 0, out available, 0);
+                if (peeked == 0) {
+                    log("discord: the pipe closed");
+                    CloseHandle(watched);
+                    pipe = null;
+                    nextDiscord = now + 5000;
+                } else if (available > 0) {
+                    byte[] reply = new byte[8192];
+                    uint read = 0;
+                    ReadFile(watched, reply, 8192, out read, null);
+                    long offset = 0;
+                    while (offset < (read as long)) {
+                        Message? message = discord.readMessageAt(reply, offset, read as long);
+                        if (message == null) {
+                            break;
                         }
+                        string event = discord.eventOf(message.payload);
+                        if (!event.isEmpty()) {
+                            log("discord in: '{event}'");
+                        }
+                        if (event == "VOICE_SETTINGS_UPDATE") {
+                            bool nowMuted = discord.dataFlag(message.payload, "mute", muted);
+                            bool nowDeaf = discord.dataFlag(message.payload, "deaf", deafened);
+                            log("discord: event says mute={nowMuted} deaf={nowDeaf}");
+                            if (nowMuted != muted || nowDeaf != deafened) {
+                                muted = nowMuted;
+                                deafened = nowDeaf;
+                                publishSwitch(sock, muteState, muted);
+                                publishSwitch(sock, deafState, deafened);
+                                ef44.send(stateMessages(muted, deafened, brightness));
+                                log("discord -> ha: mute={muted} deaf={deafened}");
+                            }
+                        }
+                        offset = offset + message.size;
                     }
-                    offset = offset + message.size;
                 }
             }
-            seen = applyStoredLevels(seen);
+            if (now >= nextLevels) {
+                nextLevels = now + 2000;
+                seen = applyStoredLevels(seen);
+            }
         }
-        log("a connection dropped; reconnecting in 5s");
-        CloseHandle(pipe);
+        log("the broker connection dropped; reconnecting in 5s");
+        HANDLE? leaving = pipe;
+        if (leaving != null) {
+            CloseHandle(leaving);
+        }
         closesocket(sock);
         Sleep(5000);
     }
+    ef44.disconnect();
     WSACleanup();
     return 0;
 }

@@ -34,6 +34,8 @@ import PacketKind from @deck.core.mqtt;
 import ConnectResult from @deck.core.mqtt;
 import Path from @std.fs;
 import @deck.core.bridge;
+import @deck.core.midiin;
+import MidiInput from @deck.core.midiin;
 
 
 external type HMIDIOUT;
@@ -65,6 +67,7 @@ external from libc {
     PeekNamedPipe(HANDLE handle, long buffer, uint size, long read, out uint available,
                   long left) -> int;
     Sleep(uint milliseconds);
+    GetTickCount64() -> ulong;
     GetLastError() -> uint;
     SetLastError(uint code);
     CloseHandle(HANDLE handle) -> int;
@@ -789,6 +792,50 @@ mixMute() -> int {
     return 0;
 }
 
+// Listens to the EF44's MIDI input through an Ens callback and prints what arrives. The first
+// argument is how many seconds to listen for.
+midiInProbe() -> int {
+    let args = environment.arguments();
+    long seconds = 30;
+    if (args.length > 1) {
+        long? given = parse.parseLong(args[1]);
+        if (given != null) {
+            seconds = given;
+        }
+    }
+    let input = new MidiInput();
+    string wanted = config.loadOrCreate().midiInPort();
+    int result = input.open(wanted);
+    if (result == -1) {
+        print("no MIDI input port contains '{wanted}'");
+        return 1;
+    }
+    if (result != 0) {
+        print("opening the input failed with {result}");
+        return 1;
+    }
+    print("listening for {seconds} seconds: turn an encoder, move a fader, press a button");
+    ulong until = GetTickCount64() + ((seconds * 1000) as ulong);
+    long count = 0;
+    while (GetTickCount64() < until) {
+        long message = input.next();
+        if (message < 0) {
+            Sleep(2);
+            continue;
+        }
+        if (message == midiin.inputClosed()) {
+            print("the input closed: the device was unplugged");
+            break;
+        }
+        let parts = midi.decode(message as uint);
+        print("  status {parts.status}  data1 {parts.data1}  data2 {parts.data2}");
+        count++;
+    }
+    input.close();
+    print("{count} message(s)");
+    return count > 0 ? 0 : 2;
+}
+
 main() -> int {
     let args = environment.arguments();
     string which = args.length > 0 ? args[0] : "config-path";
@@ -820,6 +867,7 @@ main() -> int {
         "led-set" -> ledSet(),
         "led-rgb" -> bridge.ledRgb(),
         "autostart" -> result = autostart(),
+        "midi-in" -> result = midiInProbe(),
         "mix-list" -> result = mixList(),
         "mix-set" -> result = mixSet(),
         "mix-mute" -> result = mixMute(),
