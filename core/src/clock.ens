@@ -1,0 +1,42 @@
+// The local date and time, for the log. The standard library has no clock, so this asks Windows.
+import StringBuilder from @std.text.stringbuilder;
+
+external from libc {
+    GetLocalTime(byte[] time);
+}
+
+// A number as at least two digits.
+two(long value) -> string {
+    return value < 10 ? "0" + value.toString() : value.toString();
+}
+
+// The time written as `2026-12-05 15:34:35`.
+export format(long year, long month, long day, long hour, long minute, long second) -> string {
+    let builder = new StringBuilder();
+    builder.append(year.toString());
+    builder.append("-");
+    builder.append(two(month));
+    builder.append("-");
+    builder.append(two(day));
+    builder.append(" ");
+    builder.append(two(hour));
+    builder.append(":");
+    builder.append(two(minute));
+    builder.append(":");
+    builder.append(two(second));
+    return builder.toString();
+}
+
+// One 16-bit field of a SYSTEMTIME, counted in fields from the start.
+field(byte[] data, long index) -> long {
+    return (data[index * 2] as long) + (data[index * 2 + 1] as long) * 256;
+}
+
+// The local time now. A SYSTEMTIME is eight 16-bit fields: year, month, day of week, day, hour,
+// minute, second, millisecond.
+export now() -> string {
+    byte[] time = new byte[16];
+    GetLocalTime(time);
+    return format(field(time, 0), field(time, 1), field(time, 3), field(time, 4), field(time, 5),
+        field(time, 6));
+}

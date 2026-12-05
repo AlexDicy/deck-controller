@@ -1,0 +1,15 @@
+import @std.testing;
+import clock;
+
+test "a time is written with two digits for each part after the year" {
+    try testing.assertEqual(clock.format(2026, 12, 5, 9, 4, 7), "2026-12-05 09:04:07");
+}
+
+test "two-digit parts are left alone" {
+    try testing.assertEqual(clock.format(2026, 11, 30, 23, 59, 58), "2026-11-30 23:59:58");
+}
+
+test "the time now has the shape of a stamp" {
+    string stamp = clock.now();
+    try testing.assertEqual(stamp.length, 19);
+}

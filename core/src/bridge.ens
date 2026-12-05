@@ -40,6 +40,7 @@ import Path from @std.fs;
 import native;
 import positions;
 import midiin;
+import clock;
 import Ef44 from ef44;
 import HMIDIOUT from native;
 import HWND from native;
@@ -68,6 +69,7 @@ external from libc {
                   long left) -> int;
     Sleep(uint milliseconds);
     GetTickCount64() -> ulong;
+    CreateMutexA(HANDLE? attributes, int initialOwner, string name) -> HANDLE?;
     GetLastError() -> uint;
     SetLastError(uint code);
     CloseHandle(HANDLE handle) -> int;
@@ -104,6 +106,8 @@ export logCapBytes() -> long {
 export log(string line) {
     print(line);
     let entry = new StringBuilder();
+    entry.append(clock.now());
+    entry.append("  ");
     entry.append(line);
     entry.append("\n");
     Path file = config.configDirectory().join("deck.log");
@@ -356,6 +360,14 @@ export runDaemon() -> int {
     if (host.isEmpty() || token.isEmpty() || clientId.isEmpty()) {
         log("the configuration needs mqtt.host, discord.clientId and discord.accessToken");
         return 1;
+    }
+    // One daemon at a time: two would fight over the EF44 and publish over each other. The mutex lives
+    // as long as the process does, so it needs no release.
+    SetLastError(0);
+    HANDLE? guard = CreateMutexA(null, 0, "Local\\DeckController");
+    if (GetLastError() == 183) {
+        log("another DeckController is already running, so this one is stopping");
+        return 3;
     }
     JsonObject device = ha.deviceBlock(settings.deviceName(), node);
     string muteTopic = ha.commandTopic(base, "mute");
