@@ -235,15 +235,28 @@ syncLevels(LedDeck leds, int[] places, int brightness) {
     }
 }
 
-// Puts the deck back as it should look after it connects: the state colour always, and the levels only
-// when they differ from what the profile does on its own, which is when the LEDs were switched off or
-// the brightness was lowered. Sending levels otherwise would light a fader it has not heard from.
+// The messages that set the LEDs whose level is known: every encoder, and each fader the daemon has
+// heard from. A fader it has not heard from is left alone rather than guessed at.
+knownLevels(LedDeck leds, int[] places, int brightness) -> uint[] {
+    let messages = new List<uint>();
+    for (long element = 0; element < 8; element++) {
+        if (element < 4 || places[element] >= 0) {
+            for (uint message in leds.setOne(element,
+                    led.elementLevel(element as int, places, brightness))) {
+                messages.push(message);
+            }
+        }
+    }
+    return messages.toArray();
+}
+
+// Puts the deck back as it should look after it connects. The profile does not light the faders
+// itself, so everything known is sent: the levels, or darkness when the LEDs are off, and the state
+// colour.
 restoreDeck(Ef44 ef44, LedDeck leds, int[] places, bool ledsOn, bool muted, bool deafened,
             int brightness) {
     syncLevels(leds, places, brightness);
-    if (!ledsOn || brightness != 100) {
-        ef44.send(ledsOn ? leds.restore() : leds.blank());
-    }
+    ef44.send(ledsOn ? knownLevels(leds, places, brightness) : leds.blank());
     if (ledsOn) {
         ef44.send(stateMessages(muted, deafened, brightness));
     }
@@ -628,10 +641,10 @@ export runDaemon() -> int {
                     places[i] = latest[i];
                     placesChanged = true;
                 }
-                // The profile lights a moved fader to its own scale, which ignores the brightness and
-                // the LEDs being off. Say what it should be straight after, so it is corrected before
-                // it is seen. Nothing to correct at full brightness with the LEDs on.
-                if (!ledsOn || (i >= 4 && brightness != 100)) {
+                // A fader's LED follows its position, scaled by the brightness, and is dark when the
+                // LEDs are off. With the profile's automatic intensity switched off this is the only
+                // thing that lights it; with it on, this is what corrects the profile's own level.
+                if (!ledsOn || i >= 4) {
                     int level = ledsOn ? led.elementLevel(i, places, brightness) : 0;
                     if (ledsOn) {
                         leds.setOne(i, level);
