@@ -123,7 +123,11 @@ external from user32 {
     GetWindowTextA(HWND? window, byte[] buffer, int max) -> int;
     GetClassNameA(HWND? window, byte[] buffer, int max) -> int;
     SendMessageA(HWND? window, uint message, long wparam, long lparam) -> long;
-    SendNotifyMessageA(HWND? window, uint message, long wparam, TabItem item) -> int;
+    GetFocus() -> HWND?;
+    IsWindowEnabled(HWND? window) -> int;
+    SetFocus(HWND? window) -> HWND?;
+    ScreenToClient(HWND? window, out Point point) -> int;
+    DrawFocusRect(long dc, Rect rect) -> int;
     SendDlgItemMessageA(HWND? window, int id, uint message, long wparam, string text) -> long;
     SetWindowLongPtrA(HWND? window, int index, long value) -> long;
     GetWindowLongPtrA(HWND? window, int index) -> long;
@@ -156,6 +160,9 @@ external from gdi32 {
     CreateSolidBrush(uint colour) -> long;
     SelectObject(long dc, long object) -> long;
     DeleteObject(long object) -> int;
+    CreatePen(int style, int width, uint colour) -> long;
+    MoveToEx(long dc, int x, int y, long previous) -> int;
+    LineTo(long dc, int x, int y) -> int;
     RoundRect(long dc, int left, int top, int right, int bottom, int width, int height) -> int;
     CreateFontA(int height, int width, int escapement, int orientation, int weight, int italic, int underline,
                 int strike, int charset, int precision, int clip, int quality, int pitch, string face) -> long;
@@ -190,10 +197,14 @@ external from libc {
     CreateActCtxA(ActCtx context) -> long;
     ActivateActCtx(long context, out long cookie) -> int;
     malloc(long size) -> long;
+    free(long block);
+    lstrcpyA(byte[] destination, long source) -> long;
     memset(long target, int value, ulong size) -> long;
     // The same C function twice under another name is not allowed, so this one takes the pointer
     // Windows hands the window procedure (WM_NOTIFY, WM_DRAWITEM) as the handle type it arrives in.
     memmove(byte[] destination, HWND? source, long count) -> long;
+    // The write direction, for WM_MEASUREITEM: the pointer is held as a handle, so the destination is one.
+    memcpy(HWND? destination, byte[] source, long count) -> long;
 }
 
 // Control ids. The thousands digit says which page the control belongs to, so a page can be shown
@@ -314,6 +325,14 @@ accentColour(bool dark, int level) -> uint {
     return 0xC06700;
 }
 
+// Text on the accent fill: dark on the light cyan of dark mode, white on the blue of light mode.
+onAccent(bool dark) -> uint {
+    if (dark) {
+        return 0x101010;
+    }
+    return 0xFFFFFF;
+}
+
 // Reading a number out of the bytes C wrote.
 byteAt(byte[] raw, int at) -> long {
     return (raw[at] as long) & 255;
@@ -362,9 +381,7 @@ paintControl(HWND? window, uint message, long dc, HWND? control) -> long {
 // are flat text with an accent underline under the chosen one; the others are flat rounded
 // rectangles with a thin border. The button's user data holds bit 0 "pointer is over it" and bit 1
 // "this tab is the page shown".
-drawButton(HWND? window, HWND? item) {
-    byte[] raw = new byte[64];
-    memmove(raw, item, 64);
+drawButton(HWND? window, byte[] raw) {
     int id = intAt(raw, 4) as int;
     long state = intAt(raw, 16);
     long dc = pointerAt(raw, 32);
@@ -391,10 +408,7 @@ drawButton(HWND? window, HWND? item) {
         SetDCBrushColor(dc, accentColour(dark, level));
         SelectObject(dc, GetStockObject(8));
         RoundRect(dc, area.left, area.top, area.right + 1, area.bottom + 1, rounding, rounding);
-        ink = 0xFFFFFF;
-        if (dark) {
-            ink = 0x000000;
-        }
+        ink = onAccent(dark);
     } else if (id >= 9010 && id < 9013) {
         if (!chosen) {
             ink = mutedColour(dark);
@@ -425,6 +439,259 @@ drawButton(HWND? window, HWND? item) {
     SetTextColor(dc, ink);
     SelectObject(dc, SendMessageA(button, 0x0031, 0, 0));
     DrawTextA(dc, textOf(window, id), -1, area, 0x25);
+    if ((state & 0x10) != 0) {
+        int inset = (area.bottom - area.top) / 7;
+        Rect ring = {left: area.left + inset, top: area.top + inset, right: area.right - inset,
+                     bottom: area.bottom - inset};
+        DrawFocusRect(dc, ring);
+    }
+}
+
+// The text of item `index` of a combo box (-1 is the empty selection).
+comboText(HWND? combo, int index) -> string {
+    if (index < 0) {
+        return "";
+    }
+    long block = malloc(256);
+    memset(block, 0, 256);
+    SendMessageA(combo, 0x0148, index, block);
+    byte[] buffer = new byte[256];
+    lstrcpyA(buffer, block);
+    free(block);
+    int count = 0;
+    while (count < 255 && buffer[count] != 0) {
+        count++;
+    }
+    byte[] used = new byte[count];
+    for (int i = 0; i < count; i++) {
+        used[i] = buffer[i];
+    }
+    return string.fromBytesLossy(used);
+}
+
+// WM_DRAWITEM for an owner-drawn combo box: the closed face (ODS_COMBOBOXEDIT) is a rounded field with
+// a thin border, accent while the pointer is over it or it has focus, and a chevron; the dropdown rows
+// are flat with the accent fill on the highlighted one.
+drawCombo(HWND? window, byte[] raw) {
+    int id = intAt(raw, 4) as int;
+    int index = intAt(raw, 8) as int;
+    long state = intAt(raw, 16);
+    long dc = pointerAt(raw, 32);
+    Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
+                 bottom: intAt(raw, 52) as int};
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    HWND? combo = GetDlgItem(window, id);
+    bool hot = (GetWindowLongPtrA(combo, -21) & 1) != 0;
+    bool face = (state & 0x1000) != 0;
+    int height = area.bottom - area.top;
+    uint ink = textColour(dark);
+    if ((state & 4) != 0) {
+        ink = mutedColour(dark);
+    }
+    SetDCBrushColor(dc, backgroundColour(dark));
+    FillRect(dc, area, GetStockObject(18));
+    SelectObject(dc, GetStockObject(18));
+    if (face) {
+        uint border = neutralBorder(dark);
+        if ((hot || (state & 0x10) != 0) && (state & 4) == 0) {
+            border = accentColour(dark, 0);
+        }
+        SetDCBrushColor(dc, fieldColour(dark));
+        SetDCPenColor(dc, border);
+        SelectObject(dc, GetStockObject(19));
+        RoundRect(dc, area.left, area.top, area.right, area.bottom, height / 3, height / 3);
+        int arm = height / 7;
+        if (arm < 3) {
+            arm = 3;
+        }
+        int thickness = height / 14;
+        if (thickness < 1) {
+            thickness = 1;
+        }
+        int centreX = area.right - (height * 2) / 3;
+        int centreY = area.top + height / 2;
+        long pen = CreatePen(0, thickness, ink);
+        long before = SelectObject(dc, pen);
+        MoveToEx(dc, centreX - arm, centreY - arm / 2, 0);
+        LineTo(dc, centreX, centreY + arm / 2 + 1);
+        LineTo(dc, centreX + arm + 1, centreY - arm / 2);
+        SelectObject(dc, before);
+        DeleteObject(pen);
+    } else if ((state & 1) != 0) {
+        SetDCBrushColor(dc, accentColour(dark, 0));
+        FillRect(dc, area, GetStockObject(18));
+        ink = onAccent(dark);
+    } else {
+        SetDCBrushColor(dc, fieldColour(dark));
+        FillRect(dc, area, GetStockObject(18));
+    }
+    SetBkMode(dc, 1);
+    SetTextColor(dc, ink);
+    SelectObject(dc, SendMessageA(combo, 0x0031, 0, 0));
+    Rect textArea = {left: area.left + height / 3, top: area.top, right: area.right - height, bottom: area.bottom};
+    DrawTextA(dc, comboText(combo, index), -1, textArea, 0x8024);
+}
+
+// WM_DRAWITEM for the owner-drawn frame behind an edit: a rounded field, accent border with focus.
+drawFrame(HWND? window, byte[] raw) {
+    int id = intAt(raw, 4) as int;
+    long dc = pointerAt(raw, 32);
+    Rect area = {left: intAt(raw, 40) as int, top: intAt(raw, 44) as int, right: intAt(raw, 48) as int,
+                 bottom: intAt(raw, 52) as int};
+    bool dark = (GetWindowLongPtrA(window, -21) & 1) != 0;
+    long data = GetWindowLongPtrA(GetDlgItem(window, id), -21);
+    bool combo = isComboId(id - 500);
+    bool focus = (data & 1) != 0;
+    bool hot = (data & 2) != 0 && combo;
+    bool disabled = (data & 4) != 0;
+    uint border = neutralBorder(dark);
+    if ((focus || hot) && !disabled) {
+        border = accentColour(dark, 0);
+    }
+    SetDCBrushColor(dc, backgroundColour(dark));
+    FillRect(dc, area, GetStockObject(18));
+    SetDCBrushColor(dc, fieldColour(dark));
+    SetDCPenColor(dc, border);
+    SelectObject(dc, GetStockObject(18));
+    SelectObject(dc, GetStockObject(19));
+    int height = area.bottom - area.top;
+    RoundRect(dc, area.left, area.top, area.right, area.bottom, height / 3, height / 3);
+    if (!combo) {
+        return;
+    }
+    // The closed face of a combo box: the selected text and a chevron, drawn over the control itself
+    // (which only handles the mouse and the keyboard) so that none of its white system painting shows.
+    uint ink = textColour(dark);
+    if (disabled) {
+        ink = mutedColour(dark);
+    }
+    int arm = height / 7;
+    if (arm < 3) {
+        arm = 3;
+    }
+    int thickness = height / 14;
+    if (thickness < 1) {
+        thickness = 1;
+    }
+    int centreX = area.right - (height * 2) / 3;
+    int centreY = area.top + height / 2;
+    long pen = CreatePen(0, thickness, ink);
+    long before = SelectObject(dc, pen);
+    MoveToEx(dc, centreX - arm, centreY - arm / 2, 0);
+    LineTo(dc, centreX, centreY + arm / 2 + 1);
+    LineTo(dc, centreX + arm + 1, centreY - arm / 2);
+    SelectObject(dc, before);
+    DeleteObject(pen);
+    SetBkMode(dc, 1);
+    SetTextColor(dc, ink);
+    SelectObject(dc, SendMessageA(GetDlgItem(window, id - 500), 0x0031, 0, 0));
+    Rect textArea = {left: area.left + height / 3, top: area.top, right: area.right - height, bottom: area.bottom};
+    DrawTextA(dc, comboText(GetDlgItem(window, id - 500), ((data >> 8) as int) - 1), -1, textArea, 0x8024);
+}
+
+isComboId(int id) -> bool {
+    return (id >= 2040 && id < 2044) || (id >= 3001 && id <= 3003);
+}
+
+// Puts the overlay of a combo box exactly over the combo's own window.
+syncOverlay(HWND? window, int id) {
+    HWND? combo = GetDlgItem(window, id);
+    HWND? overlay = GetDlgItem(window, id + 500);
+    if (combo == null || overlay == null) {
+        return;
+    }
+    Rect area = {};
+    GetWindowRect(combo, out area);
+    Point corner = {x: area.left, y: area.top};
+    ScreenToClient(window, out corner);
+    SetWindowPos(overlay, null, corner.x, corner.y, area.right - area.left, area.bottom - area.top, 0x10);
+}
+
+// WM_DRAWITEM: the control type at offset 0 says which of the three it is (3 combo, 4 button, 5 static).
+drawItem(HWND? window, HWND? item) {
+    byte[] raw = new byte[64];
+    memmove(raw, item, 64);
+    long kind = intAt(raw, 0);
+    if (kind == 3) {
+        drawCombo(window, raw);
+    } else if (kind == 5) {
+        drawFrame(window, raw);
+    } else {
+        drawButton(window, raw);
+    }
+}
+
+// WM_MEASUREITEM for an owner-drawn combo: C reads the item height back out of the struct behind
+// lParam, so the whole 32-byte MEASUREITEMSTRUCT is copied out, changed and copied back.
+measureItem(HWND? window, HWND? item) {
+    byte[] raw = new byte[32];
+    memmove(raw, item, 32);
+    if (intAt(raw, 0) != 3) {
+        return;
+    }
+    long dpi = (GetWindowLongPtrA(window, -21) >> 8) & 0xFFFF;
+    if (dpi == 0) {
+        dpi = 96;
+    }
+    int height = px(26, dpi as int);
+    raw[16] = (height & 255) as byte;
+    raw[17] = ((height >> 8) & 255) as byte;
+    memcpy(item, raw, 32);
+}
+
+// WM_DPICHANGED: move to the rectangle Windows suggests, then scale every control and the fonts.
+changeDpi(HWND? window, long wparam, HWND? suggested) {
+    long data = GetWindowLongPtrA(window, -21);
+    int oldDpi = ((data >> 8) & 0xFFFF) as int;
+    if (oldDpi == 0) {
+        oldDpi = 96;
+    }
+    int newDpi = (wparam & 0xFFFF) as int;
+    byte[] rc = new byte[16];
+    memmove(rc, suggested, 16);
+    int left = intAt(rc, 0) as int;
+    int top = intAt(rc, 4) as int;
+    int right = intAt(rc, 8) as int;
+    int bottom = intAt(rc, 12) as int;
+    SetWindowLongPtrA(window, -21, (data & 1) | ((newDpi as long) << 8));
+    SetWindowPos(window, null, left, top, right - left, bottom - top, 0x14);
+    rescale(window, oldDpi, newDpi);
+    applyFonts(window, newDpi, (data & 1) != 0);
+    InvalidateRect(window, 0, 1);
+}
+
+scaled(int value, int oldDpi, int newDpi) -> int {
+    return (value * newDpi + oldDpi / 2) / oldDpi;
+}
+
+scaleChild(HWND? window, int id, int oldDpi, int newDpi) {
+    HWND? child = GetDlgItem(window, id);
+    if (child == null) {
+        return;
+    }
+    Rect area = {};
+    GetWindowRect(child, out area);
+    Point corner = {x: area.left, y: area.top};
+    ScreenToClient(window, out corner);
+    SetWindowPos(child, null, scaled(corner.x, oldDpi, newDpi), scaled(corner.y, oldDpi, newDpi),
+                 scaled(area.right - area.left, oldDpi, newDpi), scaled(area.bottom - area.top, oldDpi, newDpi), 0x14);
+}
+
+rescale(HWND? window, int oldDpi, int newDpi) {
+    for (int p = 1; p <= 3; p++) {
+        for (int n = 0; n < 600; n++) {
+            scaleChild(window, p * 1000 + n, oldDpi, newDpi);
+        }
+    }
+    int[] ids = [9001, 9002, 9003, 9010, 9011, 9012];
+    for (int id in ids) {
+        scaleChild(window, id, oldDpi, newDpi);
+    }
+    int[] combos = [2040, 2041, 2042, 2043, 3001, 3002, 3003];
+    for (int id in combos) {
+        sizeCombo(GetDlgItem(window, id), newDpi);
+        syncOverlay(window, id);
+    }
 }
 
 // Fill of an ordinary button: level 0 resting, 1 pointer over, 2 pressed; 3 is a tab with the pointer
@@ -460,8 +727,14 @@ wndProc(HWND? window, uint message, long wparam, HWND? lparam) -> long {
     if (message == 0x0138 || message == 0x0133 || message == 0x0134 || message == 0x0135) {
         return paintControl(window, message, wparam, lparam);
     } else if (message == 0x002B) {
-        drawButton(window, lparam);
+        drawItem(window, lparam);
         return 1;
+    } else if (message == 0x002C) {
+        measureItem(window, lparam);
+        return 1;
+    } else if (message == 0x02E0) {
+        changeDpi(window, wparam, lparam);
+        return 0;
     } else if (message == 0x0111) {
         PostMessageA(window, postedCommand(), wparam, 0);
         return 0;
@@ -496,16 +769,28 @@ heading(HWND? parent, int d, string text, int x, int y, int id) {
 }
 
 edit(HWND? parent, int d, int x, int y, int w, int id, bool masked) {
+    // A frame (owner-drawn, id + 500) gives the rounded field; the edit is a borderless one-line box
+    // inside it, 8 px in from each side and centred vertically, so the text has a clear margin.
+    make(parent, d, "STATIC", "", 0xD, 0, x, y, w, 28, id + 500);
     int style = 0x10000 | 0x80;
     if (masked) {
         style = style | 0x20;
     }
-    make(parent, d, "EDIT", "", style, 0x200, x, y, w, 28, id);
+    make(parent, d, "EDIT", "", style, 0, x + 8, y + 5, w - 16, 18, id);
 }
 
 combo(HWND? parent, int d, int x, int y, int w, int id) {
-    make(parent, d, "COMBOBOX", "", 0x10000 | 0x200000 | 3, 0, x, y, w, 200, id);
-    SendMessageA(GetDlgItem(parent, id), 0x0153, -1, px(20, d));
+    // CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, clipped by the overlay that covers it
+    make(parent, d, "COMBOBOX", "", 0x10000 | 0x200000 | 3 | 0x10 | 0x200 | 0x4000000, 0, x, y, w, 200, id);
+    sizeCombo(GetDlgItem(parent, id), d);
+    make(parent, d, "STATIC", "", 0xD | 0x4000000, 0, x, y, w, 24, id + 500);
+    syncOverlay(parent, id);
+}
+
+// Heights of the closed face (-1) and of a dropdown row.
+sizeCombo(HWND? combo, int d) {
+    SendMessageA(combo, 0x0153, -1, px(24, d));
+    SendMessageA(combo, 0x0153, 0, px(26, d));
 }
 
 button(HWND? parent, int d, string text, int x, int y, int w, int id) {
@@ -688,14 +973,8 @@ className(HWND? control) -> string {
 themeOf(HWND? control, long mode) -> int {
     string kind = className(control);
     if (mode == 1) {
-        if (kind == "Edit" || kind == "ComboBox") {
+        if (kind == "ComboBox") {
             SetWindowTheme(control, "DarkMode_CFD", 0);
-            if (kind == "Edit") {
-                // The sunken 3-D edge is light; a thin plain border sits better on the dark fill.
-                SetWindowLongPtrA(control, -20, GetWindowLongPtrA(control, -20) & 0xFFFFFDFFL);
-                SetWindowLongPtrA(control, -16, GetWindowLongPtrA(control, -16) | 0x800000);
-                SetWindowPos(control, null, 0, 0, 0, 0, 0x27);
-            }
         } else if (kind == "ListBox" || kind == "Button" || kind == "SysTabControl32") {
             SetWindowTheme(control, "DarkMode_Explorer", 0);
             if (kind == "ListBox") {
@@ -765,7 +1044,7 @@ showPage(HWND? window, int page) {
         if (p == page) {
             command = 5;
         }
-        for (int n = 0; n < 300; n++) {
+        for (int n = 0; n < 600; n++) {
             HWND? child = GetDlgItem(window, p * 1000 + n);
             if (child != null) {
                 ShowWindow(child, command);
@@ -1097,6 +1376,10 @@ onCommand(HWND? window, State state, int id, int code) {
 }
 
 // Marks which tab is the page shown (bit 1 of its user data) and shows that page.
+firstField(int page) -> int {
+    return page * 1000;
+}
+
 switchPage(HWND? window, State state, int page) {
     state.page = page;
     for (int k = 0; k < 3; k++) {
@@ -1109,6 +1392,7 @@ switchPage(HWND? window, State state, int page) {
         InvalidateRect(tab, 0, 1);
     }
     showPage(window, page);
+    SetFocus(GetDlgItem(window, firstField(page)));
 }
 
 // Sets bit 0 of a button's user data while the pointer is over it, and repaints it when that changes.
@@ -1133,12 +1417,60 @@ hoverOne(HWND? window, int id) {
     }
 }
 
+// Keeps the overlay of a combo box up to date: its user data holds bit 0 focus or open, bit 1 pointer
+// over, bit 2 disabled, and the selected index plus one from bit 8.
+trackCombo(HWND? window, int id, int focused) {
+    HWND? combo = GetDlgItem(window, id);
+    HWND? overlay = GetDlgItem(window, id + 500);
+    if (combo == null || overlay == null || IsWindowVisible(combo) == 0) {
+        return;
+    }
+    Point at = {};
+    GetCursorPos(out at);
+    Rect area = {};
+    GetWindowRect(combo, out area);
+    long state = 0;
+    if (id == focused || SendMessageA(combo, 0x0157, 0, 0) != 0) {
+        state = state | 1;
+    }
+    if (at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom) {
+        state = state | 2;
+    }
+    if (IsWindowEnabled(combo) == 0) {
+        state = state | 4;
+    }
+    state = state | ((SendMessageA(combo, 0x0147, 0, 0) + 1) << 8);
+    if (GetWindowLongPtrA(overlay, -21) != state) {
+        SetWindowLongPtrA(overlay, -21, state);
+        InvalidateRect(overlay, 0, 1);
+    }
+}
+
 // A window that does not track the mouse hears nothing when the pointer enters a button, so the
 // timer looks at where the pointer is.
 onTimer(HWND? window) {
     int[] ids = [9001, 9002, 9010, 9011, 9012, 2030, 2031, 2032, 2033, 3005, 3006, 3007];
     for (int id in ids) {
         hoverOne(window, id);
+    }
+    int[] combos = [2040, 2041, 2042, 2043, 3001, 3002, 3003];
+    for (int id in combos) {
+        trackCombo(window, id, GetDlgCtrlID(GetFocus()));
+    }
+    // The frame behind the focused edit shows the accent border.
+    int focused = GetDlgCtrlID(GetFocus());
+    int[] edits = [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 2000, 2001, 2002, 2003, 2004, 2005,
+                   2006, 2007, 2008, 2009, 2010, 2011, 3004];
+    for (int id in edits) {
+        HWND? frame = GetDlgItem(window, id + 500);
+        long wanted = 0;
+        if (id == focused) {
+            wanted = 1;
+        }
+        if (GetWindowLongPtrA(frame, -21) != wanted) {
+            SetWindowLongPtrA(frame, -21, wanted);
+            InvalidateRect(frame, 0, 1);
+        }
     }
 }
 
@@ -1223,9 +1555,9 @@ run(Path directory, int startPage) -> int {
     if (window == null) {
         return 2;
     }
-    long flags = 0;
+    long flags = (dpi as long) << 8;
     if (dark) {
-        flags = 1;
+        flags = flags | 1;
     }
     SetWindowLongPtrA(window, -21, flags);
     int immersive = 0;
@@ -1237,6 +1569,8 @@ run(Path directory, int startPage) -> int {
     DwmSetWindowAttribute(window, 38, out backdrop, 4);
 
     createControls(window, dpi);
+    // Save is the default push button: Enter presses it (it does not close the window).
+    SendMessageA(window, 0x0401, idSave(), 0);
     applyFonts(window, dpi, dark);
     loadForm(window, state);
     switchPage(window, state, startPage);
@@ -1244,6 +1578,7 @@ run(Path directory, int startPage) -> int {
     SetTimer(window, 1, 60, 0);
     ShowWindow(window, 5);
     UpdateWindow(window);
+    SetFocus(GetDlgItem(window, firstField(startPage)));
 
     Msg msg = {};
     while (GetMessageA(out msg, null, 0, 0) > 0) {
