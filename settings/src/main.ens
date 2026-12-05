@@ -1287,7 +1287,7 @@ save(HWND? window, State state) {
         state.deckText = state.deck.toString("  ");
     }
     state.dirty = false;
-    status(window, "Saved. Restart DeckController to apply.");
+    status(window, "Saved.");
 } catch (FileSystemError failure) {
     status(window, "Could not save: " + failure.message);
 }
@@ -1368,8 +1368,13 @@ onCommand(HWND? window, State state, int id, int code) {
             state.dirty = true;
         }
     } else if (id >= 1000 && id < 2100 && code == 0x300) {
-        // EN_CHANGE of a connection or colour edit.
+        // EN_CHANGE of a connection or colour edit. A colour edit also repaints its swatch, so the
+        // preview follows what is typed (it keeps the last valid colour while a channel is empty or
+        // out of range).
         state.dirty = true;
+        if (id >= 2000 && id < 2012) {
+            refreshSwatch(window, (id - 2000) / 3);
+        }
     } else if (id >= 2040 && id < 2044 && code == 1) {
         state.dirty = true;
     }
@@ -1470,6 +1475,12 @@ onTimer(HWND? window) {
         if (GetWindowLongPtrA(frame, -21) != wanted) {
             SetWindowLongPtrA(frame, -21, wanted);
             InvalidateRect(frame, 0, 1);
+            // The frame is a sibling drawn behind its edit, and painting it covers the edit's text. Paint
+            // the frame now and then the edit over it, so the text is back at once.
+            UpdateWindow(frame);
+            HWND? field = GetDlgItem(window, id);
+            InvalidateRect(field, 0, 1);
+            UpdateWindow(field);
         }
     }
 }
