@@ -312,6 +312,38 @@ publishEvent(long sock, string topic, string kind) {
     send(sock, packet, packet.length as int, 0);
 }
 
+// Trades the refresh token for a new access token and stores both, which is what an expired access
+// token needs. The daemon notices the configuration changed and reconnects with it.
+renewDiscordToken() -> bool {
+    let settings = config.loadOrCreate();
+    string refreshToken = settings.discordRefreshToken();
+    if (refreshToken.isEmpty() || settings.discordClientSecret().isEmpty()) {
+        log("discord: the token expired and there is no refresh token to renew it; run discord-connect");
+        return false;
+    }
+    string response = try discord.refresh(settings.discordClientId(), settings.discordClientSecret(),
+        refreshToken);
+    string renewed = discord.accessTokenOf(response) ?? "";
+    if (renewed.isEmpty()) {
+        log("discord: renewing the token failed: {response}");
+        return false;
+    }
+    settings.setString("discord", "accessToken", renewed);
+    string rotated = discord.refreshTokenOf(response) ?? "";
+    if (!rotated.isEmpty()) {
+        settings.setString("discord", "refreshToken", rotated);
+    }
+    try settings.save(config.configFile());
+    log("discord: the token had expired, so it was renewed");
+    return true;
+} catch (HttpError problem) {
+    log("discord: renewing the token failed: {problem.message}");
+    return false;
+} catch (FileSystemError problem) {
+    log("discord: could not save the renewed token: {problem.message}");
+    return false;
+}
+
 // Opens Discord's pipe and gets as far as having its voice settings subscribed. Null when Discord is
 // not running or refuses the token, which are both worth trying again later.
 openDiscordSession(string clientId, string token) -> HANDLE? {
@@ -331,6 +363,7 @@ openDiscordSession(string clientId, string token) -> HANDLE? {
     if (discord.eventOf(auth ?? "") == "ERROR") {
         log("discord: the token was refused: {auth ?? ""}");
         CloseHandle(pipe);
+        renewDiscordToken();
         return null;
     }
     // Without this subscription Discord never volunteers a change, so a keyboard mute would be
