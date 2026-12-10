@@ -59,3 +59,25 @@ void midiq_mark_stopped(void) {
 long long midiq_is_stopped(void) {
     return (long long)stoppedFlag;
 }
+
+// Whether the PC is going to sleep, raised by the tray thread, and whether the daemon has switched the
+// LEDs off for it. The tray waits on the second before letting the suspend go ahead.
+static volatile LONG asleepFlag = 0;
+static volatile LONG blankedFlag = 0;
+
+void midiq_set_asleep(long long asleep) {
+    InterlockedExchange(&asleepFlag, (LONG)asleep);
+    InterlockedExchange(&blankedFlag, 0);
+}
+
+long long midiq_is_asleep(void) {
+    return (long long)asleepFlag;
+}
+
+void midiq_mark_blanked(void) {
+    InterlockedExchange(&blankedFlag, 1);
+}
+
+long long midiq_is_blanked(void) {
+    return (long long)blankedFlag;
+}

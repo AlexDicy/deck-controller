@@ -79,6 +79,10 @@ external from midiq {
     midiq_quit_requested() -> long;
     midiq_mark_stopped();
     midiq_is_stopped() -> long;
+    midiq_set_asleep(long asleep);
+    midiq_is_asleep() -> long;
+    midiq_mark_blanked();
+    midiq_is_blanked() -> long;
 }
 
 // What the menu and the icon ask for.
@@ -124,6 +128,24 @@ export quitRequested() -> bool {
 // Tells the tray the daemon is done with the deck, which is what a shutting-down Windows waits for.
 export markStopped() {
     midiq_mark_stopped();
+}
+
+// Whether the PC is going to sleep, which the daemon answers by switching the LEDs off.
+export asleep() -> bool {
+    return midiq_is_asleep() != 0;
+}
+
+// Tells the tray the LEDs are off, which is what a suspending Windows waits for.
+export markBlanked() {
+    midiq_mark_blanked();
+}
+
+// Raises or lowers the sleeping flag, and when going to sleep waits, up to `millis`, for the LEDs.
+setAsleep(bool asleep, uint millis) {
+    midiq_set_asleep(asleep ? 1 : 0);
+    for (uint waited = 0; asleep && waited < millis && midiq_is_blanked() == 0; waited += 20) {
+        Sleep(20);
+    }
 }
 
 // Asks the daemon to stop and waits, up to `millis`, for it to say it has.
@@ -236,6 +258,14 @@ windowProcedure(long window, uint message, long wparam, long lparam) -> long {
             waitUntilStopped(4000);
         }
         return 0;
+    } else if (message == 0x0218) {
+        // WM_POWERBROADCAST: 4 is the PC going to sleep, 7 and 18 are it waking up again.
+        if (wparam == 4) {
+            setAsleep(true, 1500);
+        } else if (wparam == 7 || wparam == 18) {
+            setAsleep(false, 0);
+        }
+        return 1;
     } else if (message == 0x0010) {
         DestroyWindow(window);
         return 0;

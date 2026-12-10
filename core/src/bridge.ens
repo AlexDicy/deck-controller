@@ -274,6 +274,20 @@ restoreDeck(Ef44 ef44, LedDeck leds, int[] places, bool ledsOn, bool muted, bool
     }
 }
 
+// Switches the LEDs off when the PC goes to sleep and back on when it wakes, without touching what is
+// saved. `wasAsleep` is what the last call returned; so is the result.
+followSleep(bool wasAsleep, Ef44 ef44, LedDeck leds, int[] places, bool ledsOn, bool muted,
+            bool deafened, int brightness) -> bool {
+    bool asleep = tray.asleep();
+    if (asleep && !wasAsleep) {
+        ef44.send(leds.blank());
+        tray.markBlanked();
+    } else if (!asleep && wasAsleep && ef44.isConnected()) {
+        restoreDeck(ef44, leds, places, ledsOn, muted, deafened, brightness);
+    }
+    return asleep;
+}
+
 // Publishes one value, retained, so Home Assistant has the last one after a restart.
 publishNumber(long sock, string topic, int value) {
     byte[] packet = mqtt.publishText(topic, value.toString(), true);
@@ -530,12 +544,14 @@ daemonLoop(Config settings) -> int {
     bool[] volumePending = new bool[4];
     long[] volumeAt = new long[4];
     bool deckWasUp = false;
+    bool wasAsleep = false;
     HANDLE? pipe = null;
     int running = 1;
     while (running == 1) {
         if (tray.quitRequested()) {
             break;
         }
+        wasAsleep = followSleep(wasAsleep, ef44, leds, places, ledsOn, muted, deafened, brightness);
         if (reloadConfig) {
             reloadConfig = false;
             settings = config.loadOrCreate();
@@ -667,6 +683,7 @@ daemonLoop(Config settings) -> int {
                 break;
             }
             now = GetTickCount64();
+            wasAsleep = followSleep(wasAsleep, ef44, leds, places, ledsOn, muted, deafened, brightness);
             bool changed = false;
             bool wasMuted = muted;
             bool wasDeafened = deafened;
